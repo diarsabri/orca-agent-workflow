@@ -18,6 +18,12 @@ sys.path.insert(0, str(SOURCE))
 from orca_agent_workflow import __version__, install, task_scope  # noqa: E402
 
 KIT_OWN = {".gitignore", ".gitattributes", ".agents/workflow.json", "AGENTS.md"}
+NEON_IDS = (
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+)
 
 
 class InitTests(unittest.TestCase):
@@ -236,6 +242,134 @@ class InitTests(unittest.TestCase):
         self.assertTrue((ROOT / "AGENTS.md").read_text().startswith(contract))
         config = task_scope.load_config((ROOT / ".agents/workflow.json").read_bytes())
         self.assertEqual(config["runtime"]["version"], __version__)
+
+    def planner_profiles(self):
+        config = json.loads((self.target / ".agents/workflow.json").read_text())
+        return config, config["roles"]["planner"]
+
+    def test_antigravity_planner_is_off_by_default_and_opt_in_per_exact_id(self):
+        self.assertEqual(self.init("--apply").returncode, 0)
+        config, planners = self.planner_profiles()
+        for role, profiles in config["roles"].items():
+            self.assertNotIn("antigravity", {p["agent"] for p in profiles}, role)
+        shutil.rmtree(self.target)
+        for model in NEON_IDS:
+            with self.subTest(model=model):
+                if self.target.exists():
+                    shutil.rmtree(self.target)
+                result = self.init("--antigravity-planner", model, "--apply")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                config, planners = self.planner_profiles()
+                neon = [p for p in planners if p["agent"] == "antigravity"]
+                self.assertEqual(len(neon), 1)
+                self.assertEqual(neon[0]["model"], model)
+                self.assertIs(neon[0]["enabled"], True)
+                # Planner role only; Claude/Codex planners and the coordinator are unchanged.
+                for role in ("implementer", "reviewer"):
+                    self.assertNotIn(
+                        "antigravity", {p["agent"] for p in config["roles"][role]}, role
+                    )
+                self.assertEqual(config["project"]["coordinator"]["agent"], "claude")
+                self.assertEqual(
+                    [p for p in planners if p["agent"] != "antigravity"],
+                    json.loads((install.TEMPLATE / "agents/workflow.json").read_text())["roles"][
+                        "planner"
+                    ],
+                )
+                self.assertEqual(self.launcher("check").returncode, 0)
+                # Re-running keeps the generated project unchanged.
+                again = self.init("--antigravity-planner", model, "--apply")
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertEqual(
+                    {f["action"] for f in json.loads(again.stdout)["files"]}, {"unchanged"}
+                )
+
+    def test_antigravity_planner_flag_does_not_change_the_template_or_other_files(self):
+        plain = self.base / "plain"
+        self.assertEqual(
+            self.run_cli("init", "--target", str(plain), "--name", "Example App",
+                         "--repository", "example/application", "--coordinator", "claude",
+                         "--apply").returncode,
+            0,
+        )
+        self.assertEqual(self.init("--antigravity-planner", NEON_IDS[2], "--apply").returncode, 0)
+        names = sorted(
+            p.relative_to(plain).as_posix() for p in plain.rglob("*") if p.is_file()
+        )
+        self.assertEqual(names, self.files())
+        for name in names:
+            if name == ".agents/workflow.json":
+                continue
+            with self.subTest(path=name):
+                self.assertEqual((plain / name).read_bytes(), (self.target / name).read_bytes())
+
+    def test_antigravity_planner_rejects_aliases_and_unrelated_models_before_writing(self):
+        for model in (
+            "gemini-4-neon",
+            "neon",
+            "gemini-neon",
+            "latest",
+            "gemini-4-neon-max",
+            "gemini-4-neon-HIGH",
+            "gemini-4-neon-high ",
+            " gemini-4-neon-high",
+            "gemini-3-pro",
+            "claude-opus-5-5",
+            "gpt-6.2-sol",
+            "",
+        ):
+            for extra in ((), ("--apply",)):
+                with self.subTest(model=model, apply=bool(extra)):
+                    result = self.init("--antigravity-planner", model, *extra)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(self.target.exists())
+                    self.assertIn("init:", result.stderr)
+        # An existing project's files are not touched by a rejected request.
+        self.target.mkdir()
+        (self.target / "README.md").write_text("existing application\n")
+        result = self.init("--antigravity-planner", "gemini-4-neon", "--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.files(), ["README.md"])
+
+    def test_antigravity_preview_is_write_free(self):
+        result = self.init("--antigravity-planner", NEON_IDS[2])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["applied"])
+        self.assertFalse(self.target.exists())
+
+    def test_existing_configuration_is_kept_when_the_flag_is_repeated(self):
+        self.assertEqual(self.init("--apply").returncode, 0)
+        before = (self.target / ".agents/workflow.json").read_bytes()
+        result = self.init("--antigravity-planner", NEON_IDS[2], "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # init never rewrites an existing config; adding the profile is a reviewed change.
+        self.assertEqual((self.target / ".agents/workflow.json").read_bytes(), before)
+
+    def test_antigravity_is_not_a_coordinator_choice_and_has_no_other_roles(self):
+        result = self.init("--coordinator", "antigravity", "--antigravity-planner", NEON_IDS[2],
+                           "--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.init("--antigravity-planner", NEON_IDS[2], "--apply").returncode, 0)
+        path = self.target / ".agents/workflow.json"
+        original = path.read_text()
+        for role in ("implementer", "reviewer"):
+            with self.subTest(role=role):
+                config = json.loads(original)
+                config["roles"][role].append(
+                    {"agent": "antigravity", "model": NEON_IDS[2], "enabled": True}
+                )
+                path.write_text(json.dumps(config, indent=2) + "\n")
+                self.assertNotEqual(self.launcher("check").returncode, 0)
+        config = json.loads(original)
+        config["roles"]["planner"][-1]["model"] = "gemini-4-neon"
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        result = self.launcher("check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exact model", result.stderr)
+        path.write_text(original)
+        self.assertEqual(self.launcher("check").returncode, 0)
 
 
 class MigrateTests(unittest.TestCase):

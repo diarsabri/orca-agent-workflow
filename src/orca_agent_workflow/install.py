@@ -122,6 +122,12 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
     )
     if not review_gate.exact_model(agent, model):
         raise ValueError("The default coordinator profile needs an exact model ID")
+    if args.antigravity_planner is not None:
+        if not review_gate.exact_model("antigravity", args.antigravity_planner, role="planner"):
+            raise ValueError("Choose an exact Antigravity Gemini 4 Neon model ID from agy models.")
+        config["roles"]["planner"].append({
+            "agent": "antigravity", "model": args.antigravity_planner, "enabled": True,
+        })
     config["runtime"]["version"] = __version__
     config["project"] = {
         "name": name,
@@ -264,6 +270,10 @@ def main() -> int:
     parser.add_argument("--stack", choices=("python", "node", "other"))
     parser.add_argument("--check", action="append", help="Verification command; repeatable")
     parser.add_argument("--coordinator", choices=("claude", "codex"))
+    parser.add_argument(
+        "--antigravity-planner", metavar="MODEL",
+        help="Enable an exact Gemini 4 Neon model for planning through Antigravity",
+    )
     parser.add_argument("--opencode", action="store_true", help="Also install OpenCode commands")
     parser.add_argument(
         "--pre-push-hook", action="store_true", help="Also install the protected-branch hook"

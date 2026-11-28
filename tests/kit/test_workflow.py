@@ -481,6 +481,80 @@ else:
                 if mode == "launch-failed":
                     self.assertIn("synthetic-retry-id", result.stdout)
 
+    # Antigravity (Gemini 4 Neon) is an opt-in planner; it is never a coordinator.
+
+    NEON = "gemini-4-neon-high"
+
+    def neon_profile(self):
+        return {"agent": "antigravity", "model": self.NEON, "enabled": True}
+
+    def rewrite_config(self, change):
+        path = self.target / ".agents/workflow.json"
+        policy = json.loads(path.read_text())
+        change(policy)
+        path.write_text(json.dumps(policy, indent=2) + "\n")
+
+    def test_explicit_antigravity_coordinator_is_rejected_with_a_message(self):
+        self.assertEqual(self.setup_project("--antigravity-planner", self.NEON).returncode, 0)
+
+        def select(policy):
+            policy["project"]["coordinator"] = {"agent": "antigravity", "model": self.NEON}
+
+        self.rewrite_config(select)
+        self.commit()
+        for arguments in (("start", "Add a feature", "--dry-run"), ("start", "Add a feature"), ("status",)):
+            with self.subTest(arguments=arguments):
+                result = self.app(*arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("antigravity", result.stderr.lower())
+                self.assertIn("coordinator", result.stderr.lower())
+        self.assertEqual(self.calls(), [])
+
+    def test_omitted_coordinator_skips_a_leading_neon_planner(self):
+        self.require_executable_fixtures()
+        self.assertEqual(self.setup_project("--antigravity-planner", self.NEON).returncode, 0)
+
+        def neon_first(policy):
+            del policy["project"]["coordinator"]
+            planners = policy["roles"]["planner"]
+            planners.insert(0, planners.pop())  # Neon first, then Claude and Codex
+
+        self.rewrite_config(neon_first)
+        self.assertEqual(self.config()["roles"]["planner"][0]["agent"], "antigravity")
+        self.commit()
+        result = self.app("start", "Add a feature", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertTrue(plan["ready_for_planning"], plan["before_starting"])
+        command = plan["command"]
+        self.assertEqual(command[command.index("--agent") + 1], "claude")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+        self.assertNotIn("antigravity", command)
+        self.assertEqual(self.calls(), [])
+        status = self.app("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("Coordinator: claude / claude-opus-5-5", status.stdout)
+
+    def test_neon_only_planner_reports_how_to_add_a_coordinator(self):
+        self.assertEqual(self.setup_project("--antigravity-planner", self.NEON).returncode, 0)
+
+        def only_neon(policy):
+            del policy["project"]["coordinator"]
+            policy["roles"]["planner"] = [self.neon_profile()]
+
+        self.rewrite_config(only_neon)
+        self.commit()
+        for arguments in (("start", "Add a feature", "--dry-run"), ("start", "Add a feature"), ("status",)):
+            with self.subTest(arguments=arguments):
+                result = self.app(*arguments)
+                self.assertNotEqual(result.returncode, 0)
+                message = result.stderr.lower()
+                self.assertIn("coordinator", message)
+                self.assertIn("claude", message)
+                self.assertIn("codex", message)
+                self.assertIn("workflow.json", message)
+        self.assertEqual(self.calls(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,7 +45,11 @@ def configuration(root: Path) -> tuple[dict, dict]:
     project = config["project"]
     planners = config["roles"].get("planner", [])
     coordinator = project.get("coordinator") or next(
-        (p for p in planners if p.get("enabled") is True), {}
+        (
+            p for p in planners
+            if p.get("enabled") is True and p.get("agent") in ("claude", "codex")
+        ),
+        {},
     )
     if not review_gate.exact_model(coordinator.get("agent"), coordinator.get("model")) or not any(
         p.get("enabled") is True
@@ -53,7 +57,10 @@ def configuration(root: Path) -> tuple[dict, dict]:
         and p.get("model") == coordinator.get("model")
         for p in planners
     ):
-        raise ValueError("Choose an enabled exact coordinator profile in .agents/workflow.json.")
+        raise ValueError(
+            "Choose an enabled exact coordinator profile (Claude Code or Codex) in "
+            ".agents/workflow.json. Antigravity supports planning only."
+        )
     checks = project.get("checks", [])
     if not isinstance(checks, list) or any(
         not isinstance(c, str) or not c.strip() for c in checks

@@ -28,7 +28,7 @@ def check(root: Path) -> list[str]:
                 continue
             for profile in profiles:
                 if profile.get("enabled") is True and not review_gate.exact_model(
-                    profile.get("agent"), profile.get("model")
+                    profile.get("agent"), profile.get("model"), role=role
                 ):
                     problems.append(f"Enabled {role} requires an exact model ID")
                 if (
