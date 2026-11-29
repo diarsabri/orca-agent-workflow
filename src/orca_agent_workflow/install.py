@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 from orca_agent_workflow import __version__, adoption, executables, native, review_gate, task_scope
@@ -22,6 +23,7 @@ RULE_FILES = {".gitignore", ".gitattributes"}  # existing files get the missing 
 RUNTIME = ".agents/runtime/orca_agent_workflow"
 MERGE_FOLDER = ".tmp/orca-agent-workflow/merge"
 KIT_DOCS = "https://github.com/diarsabri/orca-agent-workflow/blob/"
+REPOSITORY_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+", re.ASCII)
 
 
 def destination(stored: str) -> str:
@@ -65,18 +67,37 @@ def load(path: Path) -> dict:
 def detect(root: Path) -> tuple[str, list[str]]:
     """Suggestions only: never run application commands or install dependencies."""
     if (root / "package.json").is_file():
-        package = load(root / "package.json")
-        manager = str(package.get("packageManager", "npm")).split("@")[0]
+        try:
+            package = load(root / "package.json")
+        except (OSError, ValueError):
+            return "node", []
+        raw_manager = package.get("packageManager")
+        manager = raw_manager.split("@")[0] if isinstance(raw_manager, str) else "npm"
         if manager not in ("npm", "pnpm", "yarn", "bun"):
             manager = "npm"
-        scripts = package.get("scripts", {})
-        return "node", [f"{manager} run {key}" for key in ("check", "test") if key in scripts]
-    if (root / "pyproject.toml").is_file() or list(root.glob("*.py")) or (root / "tests").is_dir():
+        scripts = package.get("scripts")
+        if not isinstance(scripts, dict):
+            return "node", []
+        return "node", [
+            f"{manager} run {key}"
+            for key in ("check", "test")
+            if isinstance(scripts.get(key), str) and scripts[key].strip()
+        ]
+    if (
+        (root / "pyproject.toml").is_file()
+        or any(p.is_file() for p in root.glob("*.py"))
+        or (root / "tests").is_dir()
+    ):
         # Only suggest unittest when a real test module explicitly imports it.
-        tests = list((root / "tests").glob("test*.py"))
-        unittest_tests = tests and all(
-            "import unittest" in p.read_text(encoding="utf-8") for p in tests
-        )
+        tests = [p for p in (root / "tests").glob("test*.py") if p.is_file()]
+        unittest_tests = False
+        if tests:
+            try:
+                unittest_tests = all(
+                    "import unittest" in p.read_text(encoding="utf-8") for p in tests
+                )
+            except (OSError, UnicodeDecodeError):
+                unittest_tests = False
         return "python", ["python3 -m unittest discover -s tests"] if unittest_tests else []
     return "other", []
 
@@ -92,36 +113,73 @@ def _has_executable(name: str, target: Path) -> bool:
         return False
 
 
+def _valid_repository(value: str) -> bool:
+    parts = value.split("/")
+    return len(parts) >= 2 and all(
+        REPOSITORY_SEGMENT.fullmatch(part) and part not in (".", "..") for part in parts
+    )
+
+
+def parse_remote_repository(remote: str) -> str | None:
+    """Extract owner/name (or group/subgroup/name) from GitHub, GitLab, Bitbucket, GHE, or SSH remotes."""
+    remote = remote.strip()
+    if not remote:
+        return None
+    path: str | None = None
+    if "://" in remote:
+        parsed = urllib.parse.urlparse(remote)
+        if (
+            parsed.scheme not in ("https", "http", "ssh", "git")
+            or not parsed.netloc
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        path = parsed.path
+    else:
+        # SCP-like syntax: [user@]host:path (reject single-letter Windows drive prefixes like C:\...).
+        match = re.fullmatch(r"(?:[^@:/\\\s]+@)?([A-Za-z0-9_.-]{2,}):(.+)", remote)
+        if match:
+            path = match.group(2)
+    if not path:
+        return None
+    cleaned = path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.strip("/")
+    return cleaned if _valid_repository(cleaned) else None
+
+
 def origin_repository(target: Path) -> str | None:
     if not (target / ".git").exists():
         return None
     try:
         git = executables.git_executable(target)
-    except (FileNotFoundError, ValueError):
+        result = subprocess.run(
+            [git, "-C", str(target), "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    remote = subprocess.run(
-        [git, "-C", str(target), "config", "--get", "remote.origin.url"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    ).stdout.strip()
-    match = re.fullmatch(
-        r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?", remote
-    )
-    return match[1] if match else None
+    if result.returncode != 0:
+        return None
+    return parse_remote_repository(result.stdout)
 
 
 def render_config(target: Path, args: argparse.Namespace) -> bytes:
     """A new project's .agents/workflow.json; an existing one is never rewritten."""
     config = json.loads((TEMPLATE / "agents/workflow.json").read_text(encoding="utf-8"))
     stack, checks = detect(target) if target.exists() else ("other", [])
-    name = args.name or target.name.replace("-", " ").replace("_", " ").title()
-    repository = args.repository or origin_repository(target) or "local/" + re.sub(
-        r"[^a-z0-9]+", "-", target.name.lower()
-    ).strip("-")
+    default_name = target.name.replace("-", " ").replace("_", " ").strip().title() or "Project"
+    name = args.name if args.name is not None else default_name
+    default_slug = re.sub(r"[^a-z0-9]+", "-", target.name.lower()).strip("-") or "project"
+    repository = args.repository or origin_repository(target) or f"local/{default_slug}"
     if not name.strip() or "\n" in name or "\r" in name:
         raise ValueError("Use a non-empty, single-line project name")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+    if not _valid_repository(repository):
         raise ValueError("Repository must be owner/name")
     checks = args.check if args.check is not None else checks
     if any(not isinstance(c, str) or not c.strip() for c in checks):
@@ -134,10 +192,15 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
         else "claude"
     )
     model = next(
-        p["model"]
-        for p in config["roles"]["planner"]
-        if p["agent"] == agent and p.get("enabled") is True
+        (
+            p.get("model")
+            for p in config["roles"].get("planner", [])
+            if isinstance(p, dict) and p.get("agent") == agent and p.get("enabled") is True
+        ),
+        None,
     )
+    if model is None:
+        raise ValueError(f"No enabled planner profile for coordinator {agent!r} in template")
     if not review_gate.exact_model(agent, model):
         raise ValueError("The default coordinator profile needs an exact model ID")
     if args.antigravity_planner is not None:
@@ -282,7 +345,7 @@ def main() -> int:
     parser.add_argument("--target", type=Path, default=Path("."), help="Project folder")
     parser.add_argument("--apply", action="store_true", help="Write; without it, only preview")
     parser.add_argument("--name")
-    parser.add_argument("--repository", help="GitHub owner/name (default: origin)")
+    parser.add_argument("--repository", help="Repository owner/name (default: origin)")
     parser.add_argument("--stack", choices=("python", "node", "other"))
     parser.add_argument("--check", action="append", help="Verification command; repeatable")
     parser.add_argument("--coordinator", choices=("claude", "codex"))
@@ -315,9 +378,10 @@ def main() -> int:
         if args.apply:
             apply(target, operations)
         merges = [op["path"] for op in operations if op["action"] == "merge"]
-        config = task_scope.load_config(
-            next(op["data"] for op in operations if op["path"] == task_scope.CONFIG)
-        )
+        config_bytes = next((op["data"] for op in operations if op["path"] == task_scope.CONFIG), None)
+        if config_bytes is None:
+            raise ValueError(f"Install plan did not produce {task_scope.CONFIG}")
+        config = task_scope.load_config(config_bytes)
         report = {
             "target": str(target),
             "version": __version__,
@@ -353,6 +417,7 @@ def main() -> int:
                 "Stage the files listed under executable with `git add --chmod=+x -- <paths>`."
             )
         print(json.dumps(report, indent=2))
-    except (OSError, ValueError, KeyError, StopIteration) as exc:
-        parser.exit(1, f"init: {exc}\n")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
+        message = str(exc) or exc.__class__.__name__
+        parser.exit(1, f"init: {message}\n")
     return 0

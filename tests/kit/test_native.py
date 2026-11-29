@@ -127,3 +127,97 @@ class NativeCheckTests(unittest.TestCase):
                         "CODE_SIGN_IDENTITY=-", "test",
                     ])
                     self.assertEqual(report["revision"], "fixture-revision")
+
+    def test_destination_supports_macos_and_qualifiers_while_rejecting_injection(self):
+        valid = (
+            "platform=macOS",
+            "platform=macOS,arch=arm64",
+            "platform=macOS,arch=x86_64",
+            "platform=macOS,OS=15.2",
+            "platform=macOS,arch=arm64,OS=15.2.1",
+            DESTINATION + ",OS=18.2",
+            DESTINATION + ",arch=arm64,OS=18.2.1",
+        )
+        for value in valid:
+            with self.subTest(valid=value):
+                self.assertTrue(native.simulator_destination(value))
+        invalid = (
+            "",
+            "platform=macOS;rm -rf /",
+            "platform=macOS,arch=arm64$(whoami)",
+            "platform=macOS,OS=15.2;id",
+            "platform=macOS,arch=ppc64",
+            "platform=macOS,name=My Mac",
+            "platform=macOS,arch=arm64,arch=x86_64",
+            "platform=macOS,",
+            "platform=iOS Simulator,id=01234567-89AB-CDEF-0123-456789ABCDEF,name=Injected",
+        )
+        for value in invalid:
+            with self.subTest(invalid=value):
+                self.assertFalse(native.simulator_destination(value))
+
+    def test_derived_data_is_cleaned_up_on_success_and_failure_keeping_log_and_bundle(self):
+        for outcome in ("pass", "timeout"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.results) as directory:
+                output = Path(directory)
+                derived = output / "DerivedData"
+
+                def fake_xcodebuild(command, cwd, stdout, stderr, timeout):
+                    (derived / "Build/Intermediates").mkdir(parents=True)
+                    (derived / "Build/Intermediates/app.o").write_bytes(b"obj")
+                    stdout.write("xcodebuild output\n")
+                    if outcome == "timeout":
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    (output / "Tests.xcresult").mkdir()
+                    return subprocess.CompletedProcess(command, 0)
+
+                report = {}
+                with (
+                    patch.object(native.sys, "platform", "darwin"),
+                    patch.object(native.task_scope, "git_bytes", side_effect=[b"rev1", b""] * 2),
+                    patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                    patch.object(native, "checked_output", side_effect=["Xcode fixture", json.dumps(SUCCESS)]),
+                    patch.object(native.subprocess, "run", side_effect=fake_xcodebuild),
+                ):
+                    if outcome == "timeout":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            native.run(self.root, self.args, report)
+                    else:
+                        native.run(self.root, self.args, report)
+                        self.assertTrue((output / "Tests.xcresult").is_dir())
+                self.assertFalse(derived.exists())
+                self.assertTrue((output / "xcodebuild.log").is_file())
+
+    def test_requires_allows_data_and_framework_artifacts_and_blocks_escapes(self):
+        data_artifact = self.root / "data/models/classifier.mlmodelc"
+        data_artifact.parent.mkdir(parents=True)
+        data_artifact.write_bytes(b"weights")
+        framework = self.root / "Vendor/MyKit.xcframework"
+        framework.mkdir(parents=True)
+        self.args.requires = ["data/models/classifier.mlmodelc", "Vendor/MyKit.xcframework"]
+        self.args.destination = "platform=macOS,arch=arm64"
+        with tempfile.TemporaryDirectory(dir=self.results) as directory:
+            output = Path(directory)
+            (output / "Tests.xcresult").mkdir()
+            with (
+                patch.object(native.sys, "platform", "darwin"),
+                patch.object(native.task_scope, "git_bytes", side_effect=[b"rev1", b""] * 2),
+                patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                patch.object(native, "checked_output", side_effect=["Xcode fixture", json.dumps(SUCCESS)]),
+                patch.object(native.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            ):
+                report = {}
+                native.run(self.root, self.args, report)
+                self.assertEqual(report["passedTests"], 1)
+                self.assertIn("platform=macOS,arch=arm64", run.call_args.args[0])
+        # Absolute paths and symlink escapes are still rejected before xcodebuild.
+        for bad in ("/etc/hosts", "Vendor/../outside", "a\\b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                native.checkout_path(self.root, bad)
+        if os.name != "nt":
+            outside = self.base / "outside-artifact"
+            outside.write_text("secret", encoding="utf-8")
+            link = self.root / "Vendor/escape.bin"
+            link.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "traversal"):
+                native.checkout_path(self.root, "Vendor/escape.bin")

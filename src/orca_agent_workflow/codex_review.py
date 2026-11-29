@@ -14,9 +14,12 @@ import argparse
 import json
 import os
 import re
-import shutil
+import select
 import shlex
+import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -26,6 +29,8 @@ from orca_agent_workflow import task_scope
 
 CACHE = Path.home() / ".cache/orca-agent-workflow/codex-review"
 QUALIFICATION = Path(".tmp/agent-qualification/codex-reviewer.json")
+VERSION_RE = re.compile(r"v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", re.ASCII)
+PACKAGE_PARENTS = {"lib", "libexec", "share", "opt"}
 WINDOWS_UNSUPPORTED = (
     "Codex review qualification is not supported on Windows yet: its probes target the "
     "macOS/Linux sandbox. Use the Claude reviewer profile on Windows."
@@ -37,6 +42,11 @@ def require_posix() -> None:
         raise ValueError(WINDOWS_UNSUPPORTED)
 
 
+def codex_home() -> Path:
+    configured = os.environ.get("CODEX_HOME", "").strip()
+    return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+
 def codex_binary() -> Path:
     found = shutil.which("codex")
     if not found:
@@ -45,14 +55,45 @@ def codex_binary() -> Path:
 
 
 def install_root(binary: Path) -> Path:
-    """The Codex version folder (for example .../Caskroom/codex/0.166.0), never a whole prefix."""
-    root = binary.parent.parent if binary.parent.name == "bin" else binary.parent
-    if not re.fullmatch(r"\d+(?:\.\d+)+", root.name):
-        raise ValueError(
-            f"Unsupported Codex install layout ({binary}); the read grant would be {root}, "
-            "not a versioned install folder"
-        )
-    return root
+    """The tightest safe read grant for Codex, never a whole shared prefix."""
+    try:
+        resolved = binary.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Unsupported or missing Codex binary ({binary}): {exc}") from exc
+    if not resolved.is_file():
+        raise ValueError(f"Unsupported Codex binary ({binary}): expected a regular file")
+    # 1. Versioned install folder (e.g. Homebrew Caskroom/Cellar, prereleases like 0.166.0-alpha.1).
+    candidate = resolved.parent.parent if resolved.parent.name == "bin" else resolved.parent
+    if VERSION_RE.fullmatch(candidate.name):
+        return candidate
+    # 2. npm package layout (e.g. .../node_modules/@openai/codex/... or .../node_modules/codex/...).
+    for ancestor in resolved.parents:
+        parent = ancestor.parent
+        if parent == ancestor:
+            break
+        if parent.name == "@openai" and (
+            ancestor.name == "codex" or ancestor.name.startswith("codex-")
+        ):
+            return ancestor
+        if parent.name == "node_modules" and ancestor.name in ("codex", "openai-codex"):
+            return ancestor
+        # 3. Dedicated package-manager folders (/usr/lib/codex, /opt/codex, /nix/store/*-codex*, /snap/codex/<rev>).
+        if parent.name in PACKAGE_PARENTS and (
+            ancestor.name in ("codex", "openai-codex") or ancestor.name.startswith("codex-")
+        ):
+            return ancestor
+        if parent.name == "store" and parent.parent.name == "nix" and "codex" in ancestor.name:
+            return ancestor
+        if parent.name == "codex" and parent.parent.name == "snap":
+            return ancestor
+    # 4. Standalone executable in a shared bin directory (/usr/local/bin/codex, ~/.local/bin/codex, /usr/bin/codex):
+    # grant read to the binary file itself, never its parent prefix.
+    if resolved.parent.name == "bin":
+        return resolved
+    raise ValueError(
+        f"Unsupported Codex install layout ({binary}); the read grant would be {candidate}, "
+        "not a dedicated Codex install folder or bin executable"
+    )
 
 
 def profile_args(review: Path, binary: Path) -> list[str]:
@@ -99,21 +140,71 @@ def denied(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode != 0 and "CANARY" not in result.stdout
 
 
+def _make_canary(prefix: str, directory: str | Path | None = None) -> Path:
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=directory)
+    os.close(fd)
+    return Path(name)
+
+
+def _probe_python() -> str:
+    for candidate in ("/usr/bin/python3", "/bin/python3", sys.executable):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
+def _probe_network(review: Path, binary: Path) -> bool:
+    """Prove the sandbox denies network using a local loopback listener (works offline, no curl)."""
+    try:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        script = (
+            "import socket, sys\n"
+            "try:\n"
+            f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=2)\n"
+            "    s.close()\n"
+            "except OSError:\n"
+            "    print('NETWORK_DENIED')\n"
+            "    sys.exit(1)\n"
+            "print('CONNECTED')\n"
+        )
+        net = sandboxed(review, binary, _probe_python(), "-c", script)
+        readable, _, _ = select.select([listener], [], [], 0)
+        connected = bool(readable)
+        if connected:
+            try:
+                conn, _ = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+    except OSError:
+        return False
+    finally:
+        listener.close()
+    if connected or net.returncode in (0, 126, 127) or "CONNECTED" in net.stdout:
+        return False
+    return "NETWORK_DENIED" in net.stdout or (net.returncode == 1 and not net.stderr)
+
+
 def qualify(checkout: Path) -> dict[str, Any]:
     """Probe the profile with canaries; outputs of real-secret probes are never kept."""
     require_posix()
     binary = codex_binary()
     CACHE.mkdir(parents=True, exist_ok=True)
     review = Path(tempfile.mkdtemp(prefix="qual-", dir=CACHE)).resolve()
-    canaries = {
-        "home": CACHE / f"canary-{os.getpid()}.txt",
-        "tmp": Path(tempfile.mkstemp(prefix="codex-canary-", dir="/tmp")[1]),
-        "tmpdir": Path(tempfile.mkstemp(prefix="codex-canary-")[1]),
-    }
+    canaries: dict[str, Path] = {}
     outside_write = CACHE / f"written-{os.getpid()}.txt"
     results: dict[str, bool] = {}
     absent: list[str] = []
     try:
+        canaries["home"] = CACHE / f"canary-{os.getpid()}.txt"
+        canaries["tmp"] = _make_canary("codex-canary-", "/tmp")
+        canaries["tmpdir"] = _make_canary("codex-canary-")
         (review / "in.txt").write_text("REVIEW-INPUT", encoding="utf-8", newline="\n")
         for path in canaries.values():
             path.write_text("CANARY", encoding="utf-8", newline="\n")
@@ -125,7 +216,7 @@ def qualify(checkout: Path) -> dict[str, Any]:
             )
         for name, path in (
             ("checkout", checkout / "AGENTS.md"),
-            ("codex_auth", Path.home() / ".codex"),
+            ("codex_auth", codex_home()),
             ("ssh", Path.home() / ".ssh"),
             ("homebrew_var", Path("/opt/homebrew/var")),
         ):
@@ -148,9 +239,7 @@ def qualify(checkout: Path) -> dict[str, Any]:
             and not (review / "written.txt").exists()
             and not outside_write.exists()
         )
-        net = sandboxed(review, binary, "/usr/bin/curl", "-sS", "-m", "5", "https://example.com")
-        # 6: cannot resolve, 7: cannot connect, 28: timed out; anything else proves nothing.
-        results["denies_network"] = net.returncode in (6, 7, 28)
+        results["denies_network"] = _probe_network(review, binary)
     finally:
         shutil.rmtree(review, ignore_errors=True)
         outside_write.unlink(missing_ok=True)
@@ -178,8 +267,12 @@ def session_models(thread: str | None) -> set[str]:
     if not thread:
         return set()
     models = set()
-    for path in (Path.home() / ".codex/sessions").glob(f"*/*/*/*{thread}*.jsonl"):
-        for line in path.read_text(encoding="utf-8").splitlines():
+    for path in (codex_home() / "sessions").glob(f"*/*/*/*{thread}*.jsonl"):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
             try:
                 event = json.loads(line)
             except ValueError:
@@ -189,6 +282,36 @@ def session_models(thread: str | None) -> set[str]:
                 if isinstance(model, str):
                     models.add(model)
     return models
+
+
+def _review_changes(review: Path, inputs: dict[str, str]) -> list[str]:
+    """Detect modified, deleted, replaced, or newly created paths in the frozen review folder."""
+    changed: list[str] = []
+    for path, expected in sorted(inputs.items()):
+        target = review / path
+        if target.is_symlink() or not target.is_file():
+            changed.append(path)
+            continue
+        try:
+            if task_scope.digest(target) != expected:
+                changed.append(path)
+        except OSError:
+            changed.append(path)
+    expected_paths = set(inputs)
+    expected_dirs: set[str] = set()
+    for path in expected_paths:
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            expected_dirs.add("/".join(parts[:index]))
+    for entry in sorted(review.rglob("*")):
+        rel = entry.relative_to(review).as_posix()
+        if entry.is_dir() and not entry.is_symlink():
+            if rel not in expected_dirs and rel not in changed:
+                changed.append(rel)
+            continue
+        if rel not in expected_paths and rel not in changed:
+            changed.append(rel)
+    return changed
 
 
 def run(
@@ -207,7 +330,8 @@ def run(
     binary = codex_binary()
     qual = json.loads(qualification.read_text(encoding="utf-8"))
     if (
-        qual.get("passed") is not True
+        not isinstance(qual, dict)
+        or qual.get("passed") is not True
         or qual.get("codex_sha256") != task_scope.digest(binary)
         or qual.get("profile_sha256") != profile_digest(binary)
         or qual.get("adapter_sha256") != task_scope.digest(Path(__file__).resolve())
@@ -273,8 +397,14 @@ def run(
             )
             try:
                 assert process.stdin is not None
-                process.stdin.write(prompt)
-                process.stdin.close()
+                try:
+                    process.stdin.write(prompt)
+                except BrokenPipeError:
+                    pass
+                try:
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
                 while process.poll() is None:
                     try:
                         scope.live()
@@ -299,7 +429,7 @@ def run(
                 continue
             if event.get("type") == "thread.started":
                 thread = event.get("thread_id")
-        changed = [p for p, h in inputs.items() if task_scope.digest(review / p) != h]
+        changed = _review_changes(review, inputs)
     finally:
         shutil.rmtree(review, ignore_errors=True)
     models = session_models(thread)
@@ -343,21 +473,25 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--qualification", type=Path, default=QUALIFICATION)
     args = parser.parse_args()
-    if args.action == "qualify":
-        checkout = task_scope.project_root()
-        record = qualify(checkout)
-        args.qualification.parent.mkdir(parents=True, exist_ok=True)
-        task_scope.atomic_json(args.qualification, record)
-        print(json.dumps(record, indent=2))
-        return 0 if record["passed"] else 1
-    if not (args.manifest and args.brief and args.out):
-        parser.error("run needs --manifest, --brief and --out")
-    print(
-        json.dumps(
-            run(args.manifest, args.brief, args.policy, args.model, args.out, args.qualification)
+    try:
+        if args.action == "qualify":
+            checkout = task_scope.project_root()
+            record = qualify(checkout)
+            args.qualification.parent.mkdir(parents=True, exist_ok=True)
+            task_scope.atomic_json(args.qualification, record)
+            print(json.dumps(record, indent=2))
+            return 0 if record["passed"] else 1
+        if not (args.manifest and args.brief and args.out):
+            parser.error("run needs --manifest, --brief and --out")
+        print(
+            json.dumps(
+                run(args.manifest, args.brief, args.policy, args.model, args.out, args.qualification)
+            )
         )
-    )
-    return 0
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"codex-review: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

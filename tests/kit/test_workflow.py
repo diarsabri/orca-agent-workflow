@@ -51,14 +51,21 @@ with Path(os.environ["WORKFLOW_TEST_LOG"]).open("a") as log:
     log.write(json.dumps(args) + "\n")
 mode = os.environ.get("WORKFLOW_TEST_MODE", "registered")
 if args[:2] == ["repo", "show"]:
+    if mode == "repo-show-non-json":
+        print("orca daemon unavailable", file=sys.stderr)
+        sys.exit(1)
     if mode == "transport":
         print(json.dumps({"ok": False, "error": {"code": "runtime_access_denied"}}))
         sys.exit(1)
-    if mode in ("unregistered", "registration-failed"):
+    if mode in ("unregistered", "registration-failed", "repo-add-non-json"):
         print(json.dumps({"ok": False, "error": {"code": "repo_not_found"}}))
         sys.exit(1)
 if args[:2] == ["repo", "add"] and mode == "registration-failed":
     print(json.dumps({"ok": False, "error": {"code": "refused"}}))
+    sys.exit(1)
+if args[:2] == ["repo", "add"] and mode == "repo-add-non-json":
+    print("plain text add failure")
+    print("permission denied", file=sys.stderr)
     sys.exit(1)
 if args[:2] == ["worktree", "create"]:
     if mode == "launch-failed":
@@ -719,6 +726,82 @@ else:
         ) as git_lookup:
             self.assertEqual(install.origin_repository(self.target), "example/demo")
             git_lookup.assert_called_once_with(self.target)
+
+    def test_start_handles_non_json_repo_show_and_add_errors(self):
+        self.require_executable_fixtures()
+        self.assertEqual(self.setup_project().returncode, 0)
+        self.commit()
+        self.env["WORKFLOW_TEST_MODE"] = "repo-show-non-json"
+        show_result = self.app("start", "Add a feature")
+        self.assertNotEqual(show_result.returncode, 0)
+        self.assertIn("Orca could not inspect this project.", show_result.stderr)
+        self.assertIn("orca daemon unavailable", show_result.stderr)
+        self.assertNotIn("JSONDecodeError", show_result.stderr)
+        self.assertEqual([x[:2] for x in self.calls()], [["repo", "show"]])
+        self.log.unlink()
+        self.env["WORKFLOW_TEST_MODE"] = "repo-add-non-json"
+        add_result = self.app("start", "Add a feature")
+        self.assertNotEqual(add_result.returncode, 0)
+        self.assertIn("Orca registration failed.", add_result.stderr)
+        self.assertIn("plain text add failure", add_result.stderr)
+        self.assertIn("permission denied", add_result.stderr)
+        self.assertNotIn("JSONDecodeError", add_result.stderr)
+        self.assertEqual([x[:2] for x in self.calls()], [["repo", "show"], ["repo", "add"]])
+
+    def test_doctor_handles_missing_and_malformed_workflow_json(self):
+        empty = self.base / "no-config"
+        empty.mkdir()
+        result = subprocess.run(
+            [sys.executable, "-m", "orca_agent_workflow", "doctor"],
+            cwd=empty,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        record = json.loads(result.stdout)
+        self.assertFalse(record["contract_valid"])
+        self.assertFalse(record["project_checks_configured"])
+        self.assertTrue(record["problems"])
+        # Malformed workflow.json directly via doctor.main() also returns clean JSON and exit 1.
+        sys.path.insert(0, RUNTIME)
+        from orca_agent_workflow import doctor
+
+        (empty / ".agents").mkdir()
+        (empty / ".agents/workflow.json").write_text("{broken-json", encoding="utf-8")
+        stdout = io.StringIO()
+        with (
+            patch.object(doctor.task_scope, "project_folder", return_value=empty),
+            patch.object(sys, "stdout", stdout),
+        ):
+            code = doctor.main()
+        self.assertEqual(code, 1)
+        malformed = json.loads(stdout.getvalue())
+        self.assertFalse(malformed["contract_valid"])
+        self.assertTrue(malformed["problems"])
+
+    def test_check_sync_handles_non_dict_roles_missing_contract_docs_and_blank_checks(self):
+        sys.path.insert(0, RUNTIME)
+        from orca_agent_workflow import check_sync
+
+        self.assertEqual(self.setup_project().returncode, 0)
+        config_path = self.target / ".agents/workflow.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["project"]["checks"] = ["   ", ""]
+        config["roles"]["planner"] = ["not-a-dict", *config["roles"]["planner"]]
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        (self.target / "AGENTS.md").unlink()
+        (self.target / "CLAUDE.md").unlink()
+        (self.target / ".agents/WORKFLOW.md").unlink()
+        problems = check_sync.check(self.target)
+        joined = "\n".join(problems)
+        self.assertIn("project.checks must be a list of non-empty commands", joined)
+        self.assertIn("Invalid planner profile", joined)
+        self.assertIn("Missing workflow file: AGENTS.md", joined)
+        self.assertIn("Missing workflow file: CLAUDE.md", joined)
+        self.assertIn("Missing workflow file: .agents/WORKFLOW.md", joined)
 
 
 if __name__ == "__main__":

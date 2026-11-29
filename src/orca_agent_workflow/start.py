@@ -156,6 +156,14 @@ def status() -> int:
     return int(bool(problems))
 
 
+def _parse_json_object(raw: str) -> dict | None:
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def start(args: argparse.Namespace) -> int:
     root = task_scope.project_folder()
     project, coordinator = configuration(root)
@@ -237,11 +245,13 @@ def start(args: argparse.Namespace) -> int:
         text=True,
         timeout=30,
     )
-    reply = json.loads(result.stdout)
-    if result.returncode or reply.get("ok") is False:
-        if reply.get("error", {}).get("code") != "repo_not_found":
+    reply = _parse_json_object(result.stdout)
+    if result.returncode or reply is None or reply.get("ok") is False:
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if not isinstance(error, dict) or error.get("code") != "repo_not_found":
+            details = (result.stdout + result.stderr).strip()
             raise ValueError(
-                "Orca could not inspect this project. " + result.stdout + result.stderr
+                "Orca could not inspect this project." + (f" {details}" if details else "")
             )
         result = subprocess.run(
             resolved(["orca", "repo", "add", "--path", str(repo_path), "--json"], root),
@@ -249,8 +259,10 @@ def start(args: argparse.Namespace) -> int:
             text=True,
             timeout=30,
         )
-        if result.returncode or json.loads(result.stdout).get("ok") is False:
-            raise ValueError("Orca registration failed. " + result.stdout + result.stderr)
+        added = _parse_json_object(result.stdout)
+        if result.returncode or added is None or added.get("ok") is False:
+            details = (result.stdout + result.stderr).strip()
+            raise ValueError("Orca registration failed." + (f" {details}" if details else ""))
     print("Opening a fresh planning worktree. Repository setup hooks are skipped.", flush=True)
     result = subprocess.run(resolved(command, root), capture_output=True, text=True, timeout=60)
     try:
@@ -314,7 +326,8 @@ def main() -> int:
             raise ValueError("Python 3.11 or newer is required.")
         return start(args) if args.command == "start" else status()
     except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
-        parser.exit(1, f"orca-agent-workflow: {exc}\n")
+        message = str(exc) or exc.__class__.__name__
+        parser.exit(1, f"orca-agent-workflow: {message}\n")
     except subprocess.TimeoutExpired:
         parser.exit(
             1,

@@ -7,6 +7,15 @@ from pathlib import Path
 from orca_agent_workflow import __version__, review_gate, task_scope
 
 
+def _read_text(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def check(root: Path) -> list[str]:
     problems = []
     try:
@@ -17,8 +26,11 @@ def check(root: Path) -> list[str]:
             problems.append("runtime must pin an orca-agent-workflow version")
         elif pinned != __version__:
             problems.append(f"Runtime {__version__} differs from the pinned {pinned}")
-        if not isinstance(config["project"].get("checks", []), list):
-            problems.append("project.checks must be a list of commands")
+        checks = config["project"].get("checks", [])
+        if not isinstance(checks, list) or any(
+            not isinstance(command, str) or not command.strip() for command in checks
+        ):
+            problems.append("project.checks must be a list of non-empty commands")
         if policy.get("reviewer_provider_differs_from_planner") != "preferred":
             problems.append('reviewer_provider_differs_from_planner must be "preferred"')
         for role in ("planner", "implementer", "reviewer"):
@@ -27,6 +39,9 @@ def check(root: Path) -> list[str]:
                 problems.append(f"Missing role: {role}")
                 continue
             for profile in profiles:
+                if not isinstance(profile, dict):
+                    problems.append(f"Invalid {role} profile: expected an object")
+                    continue
                 if (
                     profile.get("enabled") is True
                     and profile.get("agent") == "antigravity"
@@ -57,23 +72,30 @@ def check(root: Path) -> list[str]:
             command = root / f".opencode/commands/{skill}.md"
             if not canonical.is_file():
                 problems.append(f"Missing shared skill: {skill}")
-            if (
-                not adapter.is_file()
-                or f".agents/skills/{skill}/SKILL.md" not in adapter.read_text(encoding="utf-8")
-            ):
+            adapter_text = _read_text(adapter)
+            if adapter_text is None or f".agents/skills/{skill}/SKILL.md" not in adapter_text:
                 problems.append(f"Claude adapter drift: {skill}")
             # OpenCode commands are optional; once installed they must stay thin.
-            if (root / ".opencode/commands").is_dir() and (
-                not command.is_file()
-                or f".agents/skills/{skill}/SKILL.md" not in command.read_text(encoding="utf-8")
-            ):
-                problems.append(f"OpenCode command drift: {skill}")
-        if ".agents/skills/start-task/SKILL.md" not in (root / "AGENTS.md").read_text(encoding="utf-8"):
-            problems.append(
-                "AGENTS.md must route substantive tasks to the shared start-task skill"
-            )
-        if "@AGENTS.md" not in (root / "CLAUDE.md").read_text(encoding="utf-8"):
-            problems.append("CLAUDE.md must import the shared contract")
+            if (root / ".opencode/commands").is_dir():
+                command_text = _read_text(command)
+                if command_text is None or f".agents/skills/{skill}/SKILL.md" not in command_text:
+                    problems.append(f"OpenCode command drift: {skill}")
+        agents_md = root / "AGENTS.md"
+        if not agents_md.is_file():
+            problems.append("Missing workflow file: AGENTS.md")
+        else:
+            agents_text = _read_text(agents_md)
+            if agents_text is None or ".agents/skills/start-task/SKILL.md" not in agents_text:
+                problems.append(
+                    "AGENTS.md must route substantive tasks to the shared start-task skill"
+                )
+        claude_md = root / "CLAUDE.md"
+        if not claude_md.is_file():
+            problems.append("Missing workflow file: CLAUDE.md")
+        else:
+            claude_text = _read_text(claude_md)
+            if claude_text is None or "@AGENTS.md" not in claude_text:
+                problems.append("CLAUDE.md must import the shared contract")
         for path in (
             ".agents/workflow.py",
             ".agents/WORKFLOW.md",

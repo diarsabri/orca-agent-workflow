@@ -22,7 +22,15 @@ def orca(cli: str, *args: str, timeout: float = 30) -> tuple[int, dict]:
     try:
         return result.returncode, json.loads(result.stdout)
     except ValueError as exc:
-        raise ValueError("Orca did not return a JSON receipt.") from exc
+        details = []
+        stderr = (result.stderr or "").strip()
+        stdout = (result.stdout or "").strip()
+        if stderr:
+            details.append(f"stderr={stderr[:300]!r}")
+        if stdout:
+            details.append(f"stdout={stdout[:300]!r}")
+        suffix = f" (rc={result.returncode}" + (f", {', '.join(details)}" if details else "") + ")"
+        raise ValueError(f"Orca did not return a JSON receipt{suffix}.") from exc
 
 
 def exact_client(bundle: Path, scope: task_scope.Scope, args: argparse.Namespace, cli: str) -> dict:
@@ -119,6 +127,10 @@ def dispatch(args: argparse.Namespace) -> None:
             raise ValueError(f"Claude is waiting for {wait['blockedReason']}. Inspect the original tab.")
         if not wait and reply.get("error", {}).get("code") != "timeout":
             raise ValueError(f"Orca readiness could not be verified: {reply.get('error')}")
+        if wait.get("blockedReason") == "agent-trust-workspace":
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.5, remaining))
     else:
         raise ValueError("Timed out before dispatch. Inspect the original tab and rerun this command if it is still live.")
     if exact_client(bundle, scope, args, cli) != identity or task_scope.digest(brief) != intent["brief_sha256"]:

@@ -53,7 +53,14 @@ def identity(path, agent):
 
 def same_cwd(actual, expected):
     # Do not resolve deleted legacy paths into unrelated projects by name.
-    return bool(actual) and os.path.normpath(actual) == os.path.normpath(str(expected))
+    if not actual:
+        return False
+    left = os.path.normpath(actual)
+    right = os.path.normpath(str(expected))
+    if sys.platform in ("win32", "darwin"):
+        left = os.path.normcase(left).lower()
+        right = os.path.normcase(right).lower()
+    return left == right
 
 
 def text_blocks(value):

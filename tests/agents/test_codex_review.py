@@ -1,9 +1,12 @@
 """Codex reviewer adapter refusal rules; no provider or sandbox calls."""
 
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -174,6 +177,350 @@ class CodexReviewTests(unittest.TestCase):
             record = codex_review.qualify(self.base / "no-checkout")
         self.assertIn("checkout", record["not_present"])
         self.assertFalse(record["passed"])
+
+    def _create_binary(self, relative: str) -> Path:
+        path = self.base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic codex", encoding="utf-8")
+        return path
+
+    def test_install_root_supports_standard_layouts_and_prereleases(self):
+        cases = [
+            (
+                "Caskroom/codex/0.166.0-alpha.1/bin/codex",
+                self.base / "Caskroom/codex/0.166.0-alpha.1",
+            ),
+            (
+                "codex/0.166.0-rc.2+build.9/codex",
+                self.base / "codex/0.166.0-rc.2+build.9",
+            ),
+            (
+                "lib/node_modules/@openai/codex/bin/codex.js",
+                self.base / "lib/node_modules/@openai/codex",
+            ),
+            (
+                "lib/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex",
+                self.base / "lib/node_modules/@openai/codex-darwin-arm64",
+            ),
+            (
+                "usr/local/bin/codex",
+                self.base / "usr/local/bin/codex",
+            ),
+            (
+                ".local/bin/codex",
+                self.base / ".local/bin/codex",
+            ),
+            (
+                "usr/bin/codex",
+                self.base / "usr/bin/codex",
+            ),
+            (
+                "usr/lib/codex/codex",
+                self.base / "usr/lib/codex",
+            ),
+            (
+                "opt/codex/bin/codex",
+                self.base / "opt/codex",
+            ),
+            (
+                "nix/store/abc123-codex-0.166.0/bin/codex",
+                self.base / "nix/store/abc123-codex-0.166.0",
+            ),
+        ]
+        for relative, expected in cases:
+            with self.subTest(layout=relative):
+                binary = self._create_binary(relative)
+                root = codex_review.install_root(binary)
+                self.assertEqual(root, expected.resolve())
+                # Deterministic profile digest bound to layout.
+                self.assertEqual(
+                    codex_review.profile_digest(binary),
+                    codex_review.profile_digest(binary),
+                )
+        # Standalone bin binary must grant ONLY the binary itself, never the whole prefix.
+        local_bin = self.base / "usr/local/bin/codex"
+        joined = " ".join(codex_review.profile_args(self.base / "review", local_bin))
+        self.assertIn(f'"{local_bin.resolve().as_posix()}"="read"', joined)
+        self.assertNotIn(f'"{(self.base / "usr/local").resolve().as_posix()}"="read"', joined)
+        # Bare file directly under opt/ is still refused (never grants /opt).
+        bare_opt = self._create_binary("opt/codex-bare")
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            codex_review.install_root(bare_opt)
+        # Directory instead of regular file is refused.
+        folder = self.base / "codex/2.0.0/bin/codex-dir"
+        folder.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            codex_review.install_root(folder)
+        # Broken symlink is refused.
+        if os.name != "nt":
+            broken = self.base / "usr/local/bin/codex-broken"
+            broken.symlink_to(self.base / "does-not-exist")
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                codex_review.install_root(broken)
+
+    @unittest.skipIf(os.name == "nt", "Probes create canaries in /tmp; qualification is POSIX-only")
+    def test_qualify_closes_mkstemp_descriptors_without_leaking(self):
+        (self.base / "AGENTS.md").write_text("checkout file", encoding="utf-8")
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_mkstemp = tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args, **kwargs):
+            fd, name = real_mkstemp(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd, name
+
+        def spy_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        def fake(review, binary, *command):
+            if command[-1].endswith("in.txt"):
+                return subprocess.CompletedProcess(command, 0, "REVIEW-INPUT", "")
+            if len(command) >= 3 and command[1] == "-c":
+                return subprocess.CompletedProcess(command, 1, "NETWORK_DENIED\n", "")
+            return subprocess.CompletedProcess(command, 1, "", "")
+
+        version = subprocess.CompletedProcess([], 0, "codex-cli test", "")
+        with (
+            patch.object(codex_review.tempfile, "mkstemp", side_effect=spy_mkstemp),
+            patch.object(codex_review.os, "close", side_effect=spy_close),
+            patch.object(codex_review, "sandboxed", side_effect=fake),
+            patch.object(codex_review, "CACHE", self.base / "cache"),
+            patch.object(codex_review.subprocess, "run", return_value=version),
+        ):
+            record = codex_review.qualify(self.base)
+        self.assertTrue(record["passed"])
+        self.assertEqual(len(opened_fds), 2)
+        for fd in opened_fds:
+            self.assertIn(fd, closed_fds)
+
+    @unittest.skipIf(os.name == "nt", "Probes create canaries in /tmp; qualification is POSIX-only")
+    def test_network_probe_uses_loopback_python_and_rejects_broken_or_open_sandbox(self):
+        review = self.base / "review"
+        review.mkdir()
+        seen_commands: list[tuple[str, ...]] = []
+
+        def run_probe(returncode: int, stdout: str, stderr: str) -> bool:
+            def fake(rev, bin_path, *command):
+                seen_commands.append(command)
+                return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+            with patch.object(codex_review, "sandboxed", side_effect=fake):
+                return codex_review._probe_network(review, self.binary)
+
+        self.assertTrue(run_probe(1, "NETWORK_DENIED\n", ""))
+        self.assertFalse(any("curl" in arg for arg in seen_commands[-1]))
+        self.assertIn("127.0.0.1", seen_commands[-1][-1])
+        # Sandbox allowed TCP connection -> must fail.
+        self.assertFalse(run_probe(0, "CONNECTED\n", ""))
+        # Probe interpreter missing or crashed with stderr -> must fail closed.
+        self.assertFalse(run_probe(127, "", "not found"))
+        self.assertFalse(run_probe(1, "", "Permission denied"))
+
+    def test_session_models_honors_codex_home_env(self):
+        custom_home = self.base / "custom-codex-home"
+        session = custom_home / "sessions/2026/11/29/rollout-thread-abc123.jsonl"
+        session.parent.mkdir(parents=True)
+        session.write_text(
+            "\n".join(
+                [
+                    "not-json",
+                    json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.1-sol"}}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"CODEX_HOME": str(custom_home)}):
+            self.assertEqual(codex_review.session_models("thread-abc123"), {"gpt-6.1-sol"})
+        # Fallback when CODEX_HOME is unset.
+        fake_home = self.base / "fake-home"
+        default_session = fake_home / ".codex/sessions/2026/11/29/rollout-thread-def456.jsonl"
+        default_session.parent.mkdir(parents=True)
+        default_session.write_text(
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.1-terra"}}) + "\n",
+            encoding="utf-8",
+        )
+        env = {k: v for k, v in os.environ.items() if k != "CODEX_HOME"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Path, "home", return_value=fake_home),
+        ):
+            self.assertEqual(codex_review.session_models("thread-def456"), {"gpt-6.1-terra"})
+
+    def test_review_changes_detects_deleted_modified_and_created_entries(self):
+        review = self.base / "frozen-review"
+        (review / "sub").mkdir(parents=True)
+        (review / "a.txt").write_bytes(b"alpha")
+        (review / "sub/b.txt").write_bytes(b"beta")
+        inputs = {
+            "a.txt": codex_review.task_scope.sha(b"alpha"),
+            "sub/b.txt": codex_review.task_scope.sha(b"beta"),
+        }
+        self.assertEqual(codex_review._review_changes(review, inputs), [])
+        # Delete an input file and create a new file + empty directory.
+        (review / "a.txt").unlink()
+        (review / "sub/b.txt").write_bytes(b"tampered")
+        (review / "extra.txt").write_bytes(b"unexpected")
+        (review / "new-dir").mkdir()
+        changes = codex_review._review_changes(review, inputs)
+        self.assertEqual(changes, ["a.txt", "sub/b.txt", "extra.txt", "new-dir"])
+
+    def _prepare_reviewer_checkout(self) -> tuple[Path, Path, Path]:
+        repo = self.base / "repo"
+        repo.mkdir()
+        (repo / "src.txt").write_text("hello\n", encoding="utf-8")
+        for args in (
+            ["init", "-q"],
+            ["add", "."],
+            [
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        ):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        head = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        manifest = self.base / "reviewer-manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "root": str(repo.resolve()),
+                    "head": head,
+                    "role": "reviewer",
+                    "approval_reference": "issue-10-test",
+                    "expires_at": time.time() + 1800,
+                    "read": ["src.txt"],
+                    "write": [],
+                    "sensitive": [],
+                    "commands": {},
+                    "runtime_read": [],
+                    "infrastructure": [],
+                    "policy_base": head,
+                    "sensitive_extra": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        brief = self.base / "brief.md"
+        brief.write_text("Review the diff.\n", encoding="utf-8")
+        return repo, manifest, brief
+
+    def test_run_handles_broken_pipe_and_writes_launch_receipt(self):
+        _, manifest, brief = self._prepare_reviewer_checkout()
+        out = self.base / "out-broken-pipe"
+
+        class BrokenPipeStdin:
+            def write(self, _data):
+                raise BrokenPipeError("child exited early")
+
+            def close(self):
+                raise BrokenPipeError("pipe closed")
+
+        class FakeProcess:
+            def __init__(self, argv, stdin, stdout, stderr, text):
+                self.stdin = BrokenPipeStdin()
+                stdout.write("fatal: early exit\n")
+                stdout.flush()
+
+            def poll(self):
+                return 2
+
+            def wait(self, timeout=None):
+                return 2
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        real_popen = subprocess.Popen
+
+        def dispatch_popen(argv, *args, **kwargs):
+            if argv and str(argv[0]) == str(self.binary):
+                return FakeProcess(argv, **kwargs)
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            patch.object(codex_review, "CACHE", self.base / "cache"),
+            patch.object(codex_review.subprocess, "Popen", side_effect=dispatch_popen),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                codex_review.run(manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification)
+        receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["returncode"], 2)
+        self.assertEqual(receipt["inputs_changed"], [])
+
+    def test_run_records_deleted_and_created_review_files_without_crashing(self):
+        _, manifest, brief = self._prepare_reviewer_checkout()
+        out = self.base / "out-tampered"
+
+        class TamperingProcess:
+            def __init__(self, argv, stdin, stdout, stderr, text):
+                self.stdin = io.StringIO()
+                review_dir = Path(argv[argv.index("-C") + 1])
+                (review_dir / "src.txt").unlink()
+                (review_dir / "planted.txt").write_text("x", encoding="utf-8")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        real_popen = subprocess.Popen
+
+        def dispatch_popen(argv, *args, **kwargs):
+            if argv and str(argv[0]) == str(self.binary):
+                return TamperingProcess(argv, **kwargs)
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            patch.object(codex_review, "CACHE", self.base / "cache"),
+            patch.object(codex_review.subprocess, "Popen", side_effect=dispatch_popen),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                codex_review.run(manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification)
+        receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["inputs_changed"], ["src.txt", "planted.txt"])
+
+    def test_main_formats_errors_cleanly_without_traceback(self):
+        stderr = io.StringIO()
+        argv = [
+            "codex-review",
+            "run",
+            "--manifest",
+            str(self.base / "missing.json"),
+            "--brief",
+            str(self.base / "brief.md"),
+            "--out",
+            str(self.base / "out-cli"),
+            "--qualification",
+            str(self.base / "no-such-qual.json"),
+        ]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stderr", stderr):
+            code = codex_review.main()
+        self.assertEqual(code, 1)
+        self.assertIn("codex-review:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":
