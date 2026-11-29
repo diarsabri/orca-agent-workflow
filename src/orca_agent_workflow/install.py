@@ -317,12 +317,10 @@ def main() -> int:
             ),
         }
         if antigravity_model is not None:
+            planners = review_gate.enabled_profiles(task_scope.roles_policy(config), "planner")
             enabled = any(
-                profile.get("agent") == "antigravity"
-                and profile.get("model") == antigravity_model
-                and profile.get("enabled") is True
-                for profile in config["roles"].get("planner", [])
-                if isinstance(profile, dict)
+                profile["agent"] == "antigravity" and profile["model"] == antigravity_model
+                for profile in planners
             )
             report["antigravity_planner"] = {"model": antigravity_model, "enabled": enabled}
             if not enabled:
