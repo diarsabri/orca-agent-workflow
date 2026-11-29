@@ -1,5 +1,6 @@
 """Codex reviewer adapter refusal rules; no provider or sandbox calls."""
 
+import contextlib
 import io
 import json
 import os
@@ -35,8 +36,9 @@ class CodexReviewTests(unittest.TestCase):
         self.which = patch.object(codex_review, "codex_binary", return_value=self.binary)
         self.which.start()
         self.addCleanup(self.which.stop)
-        # Refusal logic is platform-independent; the Windows guard has its own test.
-        self.posix = patch.object(codex_review.task_scope, "WINDOWS", False)
+        # Refusal and run logic are platform-independent; the Windows guard has its own test.
+        # Patch only require_posix so task_scope.WINDOWS stays accurate on Windows hosts.
+        self.posix = patch.object(codex_review, "require_posix")
         self.posix.start()
         self.addCleanup(self.posix.stop)
 
@@ -122,6 +124,7 @@ class CodexReviewTests(unittest.TestCase):
         self.assertNotIn('"/opt/homebrew"=', joined)
 
     def test_windows_refuses_qualification_and_runs_before_touching_codex(self):
+        self.posix.stop()
         with (
             patch.object(codex_review.task_scope, "WINDOWS", True),
             patch.object(codex_review, "sandboxed") as sandboxed,
@@ -368,10 +371,23 @@ class CodexReviewTests(unittest.TestCase):
         changes = codex_review._review_changes(review, inputs)
         self.assertEqual(changes, ["a.txt", "sub/b.txt", "extra.txt", "new-dir"])
 
-    def _prepare_reviewer_checkout(self) -> tuple[Path, Path, Path]:
+    def _prepare_reviewer_checkout(
+        self,
+        extra_files: dict[str, str] | None = None,
+        tmp_review_files: dict[str, str] | None = None,
+        brief_text: str = "Review the diff.\n",
+    ) -> tuple[Path, Path, Path]:
         repo = self.base / "repo"
         repo.mkdir()
-        (repo / "src.txt").write_text("hello\n", encoding="utf-8")
+        tracked: dict[str, str] = {"src.txt": "hello\n"}
+        if extra_files:
+            tracked.update(extra_files)
+        if tmp_review_files:
+            tracked[".gitignore"] = ".tmp/\n"
+        for rel, content in tracked.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="\n")
         for args in (
             ["init", "-q"],
             ["add", "."],
@@ -381,13 +397,20 @@ class CodexReviewTests(unittest.TestCase):
                 "-c",
                 "user.email=example@example.invalid",
                 "-c",
-                "core.hooksPath=/dev/null",
+                f"core.hooksPath={os.devnull}",
                 "commit",
                 "-qm",
                 "init",
             ],
         ):
             subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        read_paths = [p for p in sorted(tracked) if p != ".gitignore"]
+        if tmp_review_files:
+            for rel, content in sorted(tmp_review_files.items()):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8", newline="\n")
+                read_paths.append(rel)
         head = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
         ).strip()
@@ -401,7 +424,7 @@ class CodexReviewTests(unittest.TestCase):
                     "role": "reviewer",
                     "approval_reference": "issue-10-test",
                     "expires_at": time.time() + 1800,
-                    "read": ["src.txt"],
+                    "read": read_paths,
                     "write": [],
                     "sensitive": [],
                     "commands": {},
@@ -414,8 +437,27 @@ class CodexReviewTests(unittest.TestCase):
             encoding="utf-8",
         )
         brief = self.base / "brief.md"
-        brief.write_text("Review the diff.\n", encoding="utf-8")
+        brief.write_text(brief_text, encoding="utf-8", newline="\n")
         return repo, manifest, brief
+
+    def _install_fake_codex_cli(self, source: str):
+        """Write an executable fake Codex CLI script and refresh qualification hashes."""
+        self.binary.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8", newline="\n")
+        if os.name != "nt":
+            self.binary.chmod(0o755)
+        self.write_qualification(passed=True)
+        if os.name != "nt" and os.access(self.binary, os.X_OK):
+            return contextlib.nullcontext()
+        # Windows (or a noexec POSIX temp mount) cannot exec a shebang script directly;
+        # prepend sys.executable while still running a real child Python subprocess.
+        real_popen = subprocess.Popen
+
+        def run_with_python(argv, *args, **kwargs):
+            if argv and str(argv[0]) == str(self.binary):
+                argv = [sys.executable, str(self.binary), *argv[1:]]
+            return real_popen(argv, *args, **kwargs)
+
+        return patch.object(codex_review.subprocess, "Popen", side_effect=run_with_python)
 
     def test_run_handles_broken_pipe_and_writes_launch_receipt(self):
         _, manifest, brief = self._prepare_reviewer_checkout()
@@ -501,6 +543,189 @@ class CodexReviewTests(unittest.TestCase):
                 codex_review.run(manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification)
         receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
         self.assertEqual(receipt["inputs_changed"], ["src.txt", "planted.txt"])
+
+    def test_e2e_fake_cli_successful_frozen_input_review(self):
+        _, manifest, brief = self._prepare_reviewer_checkout(
+            extra_files={"sub/helper.txt": "helper-body\n"},
+            tmp_review_files={".tmp/agent-reviews/evidence.txt": "frozen-evidence\n"},
+        )
+        out = self.base / "out-e2e-ok"
+        cache_dir = self.base / "cache"
+        fake_codex_home = self.base / "codex-home"
+        fake_cli = """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+model = args[args.index("-m") + 1]
+review_dir = Path(args[args.index("-C") + 1])
+report_path = Path(args[args.index("-o") + 1])
+
+prompt = sys.stdin.read()
+assert "Review the diff." in prompt, prompt
+assert "Every readable path is copied" in prompt, prompt
+assert (review_dir / "src.txt").read_text(encoding="utf-8") == "hello\\n"
+assert (review_dir / "sub/helper.txt").read_text(encoding="utf-8") == "helper-body\\n"
+assert (
+    (review_dir / ".tmp/agent-reviews/evidence.txt").read_text(encoding="utf-8")
+    == "frozen-evidence\\n"
+)
+
+thread_id = "thread-e2e-ok"
+session = Path(os.environ["CODEX_HOME"]) / "sessions/2026/11/29" / f"rollout-{thread_id}.jsonl"
+session.parent.mkdir(parents=True, exist_ok=True)
+session.write_text(
+    json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\\n",
+    encoding="utf-8",
+)
+print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
+print(json.dumps({"type": "turn.completed", "status": "ok"}), flush=True)
+report_path.write_text("# Review Report\\n\\nNo blocking issues found.\\n", encoding="utf-8")
+"""
+        with (
+            self._install_fake_codex_cli(fake_cli),
+            patch.object(codex_review, "CACHE", cache_dir),
+            patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}),
+        ):
+            receipt = codex_review.run(
+                manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification
+            )
+        written = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt, written)
+        self.assertEqual(receipt["agent"], "codex")
+        self.assertEqual(receipt["requested_model"], "gpt-6.1-sol")
+        self.assertEqual(receipt["session_models"], ["gpt-6.1-sol"])
+        self.assertEqual(receipt["returncode"], 0)
+        self.assertIsNone(receipt["grant_ended"])
+        self.assertEqual(receipt["thread_id"], "thread-e2e-ok")
+        self.assertEqual(receipt["inputs_changed"], [])
+        self.assertEqual(
+            receipt["inputs"],
+            {
+                ".tmp/agent-reviews/evidence.txt": codex_review.task_scope.sha(
+                    b"frozen-evidence\n"
+                ),
+                "src.txt": codex_review.task_scope.sha(b"hello\n"),
+                "sub/helper.txt": codex_review.task_scope.sha(b"helper-body\n"),
+            },
+        )
+        self.assertIn("No blocking issues found.", (out / "report.md").read_text(encoding="utf-8"))
+        events = (out / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("thread-e2e-ok", events)
+        self.assertEqual(list(cache_dir.iterdir()), [])
+
+    def test_e2e_fake_cli_early_exit_and_broken_pipe_writes_launch_json(self):
+        # Large brief forces stdin.write() to hit an OS pipe buffer / BrokenPipeError when child exits immediately.
+        _, manifest, brief = self._prepare_reviewer_checkout(brief_text="A" * 262_144 + "\n")
+        out = self.base / "out-e2e-early-exit"
+        cache_dir = self.base / "cache"
+        fake_codex_home = self.base / "codex-home"
+        fake_cli = """
+import sys
+sys.stdin.close()
+print("fatal: simulated early exit", flush=True)
+sys.exit(3)
+"""
+        with (
+            self._install_fake_codex_cli(fake_cli),
+            patch.object(codex_review, "CACHE", cache_dir),
+            patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                codex_review.run(
+                    manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification
+                )
+        receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["returncode"], 3)
+        self.assertEqual(receipt["inputs_changed"], [])
+        self.assertIsNone(receipt["thread_id"])
+        self.assertEqual(receipt["session_models"], [])
+        self.assertIn("simulated early exit", (out / "events.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(list(cache_dir.iterdir()), [])
+
+    def test_e2e_fake_cli_detects_modified_deleted_and_created_frozen_inputs(self):
+        _, manifest, brief = self._prepare_reviewer_checkout(extra_files={"keep.txt": "keep\n"})
+        out = self.base / "out-e2e-mutate"
+        cache_dir = self.base / "cache"
+        fake_codex_home = self.base / "codex-home"
+        fake_cli = """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+model = args[args.index("-m") + 1]
+review_dir = Path(args[args.index("-C") + 1])
+report_path = Path(args[args.index("-o") + 1])
+sys.stdin.read()
+
+(review_dir / "src.txt").write_text("tampered\\n", encoding="utf-8")
+(review_dir / "keep.txt").unlink()
+(review_dir / "planted.txt").write_text("new\\n", encoding="utf-8")
+(review_dir / "rogue-dir").mkdir()
+
+thread_id = "thread-e2e-mutate"
+session = Path(os.environ["CODEX_HOME"]) / "sessions/2026/11/29" / f"rollout-{thread_id}.jsonl"
+session.parent.mkdir(parents=True, exist_ok=True)
+session.write_text(
+    json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\\n",
+    encoding="utf-8",
+)
+print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
+report_path.write_text("Tampered review\\n", encoding="utf-8")
+"""
+        with (
+            self._install_fake_codex_cli(fake_cli),
+            patch.object(codex_review, "CACHE", cache_dir),
+            patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                codex_review.run(
+                    manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification
+                )
+        receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["returncode"], 0)
+        self.assertEqual(
+            receipt["inputs_changed"],
+            ["keep.txt", "src.txt", "planted.txt", "rogue-dir"],
+        )
+        self.assertEqual(list(cache_dir.iterdir()), [])
+
+    def test_e2e_fake_cli_rejects_mismatched_session_model(self):
+        _, manifest, brief = self._prepare_reviewer_checkout()
+        out = self.base / "out-e2e-model"
+        cache_dir = self.base / "cache"
+        fake_codex_home = self.base / "codex-home"
+        fake_cli = """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+report_path = Path(args[args.index("-o") + 1])
+sys.stdin.read()
+
+thread_id = "thread-e2e-wrong-model"
+session = Path(os.environ["CODEX_HOME"]) / "sessions/2026/11/29" / f"rollout-{thread_id}.jsonl"
+session.parent.mkdir(parents=True, exist_ok=True)
+session.write_text(
+    json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.1-terra"}}) + "\\n",
+    encoding="utf-8",
+)
+print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
+report_path.write_text("Wrong model review\\n", encoding="utf-8")
+"""
+        with (
+            self._install_fake_codex_cli(fake_cli),
+            patch.object(codex_review, "CACHE", cache_dir),
+            patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not record exactly the requested model"):
+                codex_review.run(
+                    manifest, brief, self.policy, "gpt-6.1-sol", out, self.qualification
+                )
+        receipt = json.loads((out / "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["requested_model"], "gpt-6.1-sol")
+        self.assertEqual(receipt["session_models"], ["gpt-6.1-terra"])
+        self.assertEqual(receipt["inputs_changed"], [])
 
     def test_main_formats_errors_cleanly_without_traceback(self):
         stderr = io.StringIO()

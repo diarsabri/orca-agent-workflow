@@ -1,6 +1,8 @@
 """Exercise native verification discovery and outcome handling without Xcode."""
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -221,3 +223,226 @@ class NativeCheckTests(unittest.TestCase):
             link.symlink_to(outside)
             with self.assertRaisesRegex(ValueError, "traversal"):
                 native.checkout_path(self.root, "Vendor/escape.bin")
+
+    def test_checked_output_returns_stripped_stdout_and_raises_useful_errors(self):
+        ok = subprocess.CompletedProcess(["/usr/bin/xcodebuild", "-version"], 0, "  Xcode 16.2\n", "")
+        with patch.object(native.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(
+                native.checked_output(["/usr/bin/xcodebuild", "-version"], self.root),
+                "Xcode 16.2",
+            )
+        self.assertEqual(run.call_args.kwargs["cwd"], self.root)
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+
+        for stderr, stdout, expected in (
+            ("xcrun error details\n", "ignored stdout\n", "xcrun error details"),
+            ("   ", "stdout fallback message\n", "stdout fallback message"),
+            ("", "", "/usr/bin/xcrun failed"),
+        ):
+            failed = subprocess.CompletedProcess(["/usr/bin/xcrun"], 1, stdout, stderr)
+            with (
+                self.subTest(expected=expected),
+                patch.object(native.subprocess, "run", return_value=failed),
+            ):
+                with self.assertRaisesRegex(ValueError, expected):
+                    native.checked_output(["/usr/bin/xcrun"], self.root)
+
+    def test_main_succeeds_with_mocked_xcodebuild_and_xcrun_and_cleans_derived_data(self):
+        artifact = self.root / "Vendor/MyKit.xcframework"
+        artifact.mkdir(parents=True)
+        with tempfile.TemporaryDirectory(dir=self.results) as directory:
+            output = Path(directory)
+            derived = output / "DerivedData"
+
+            def fake_subprocess(command, **kwargs):
+                if command == ["/usr/bin/xcodebuild", "-version"]:
+                    return subprocess.CompletedProcess(command, 0, "Xcode 16.2\nBuild 16C5032a\n", "")
+                if command[0] == "/usr/bin/xcodebuild" and "test" in command:
+                    (derived / "Build/Intermediates").mkdir(parents=True)
+                    (derived / "Build/Intermediates/unit.o").write_bytes(b"obj")
+                    (output / "Tests.xcresult").mkdir()
+                    kwargs["stdout"].write("Test Suite 'AppTests' passed.\n")
+                    return subprocess.CompletedProcess(command, 0)
+                if command[:2] == ["/usr/bin/xcrun", "xcresulttool"]:
+                    return subprocess.CompletedProcess(command, 0, json.dumps(SUCCESS), "")
+                raise AssertionError(f"Unexpected command: {command}")
+
+            argv = [
+                "native-check",
+                "--container",
+                "App.xcodeproj",
+                "--scheme",
+                "App",
+                "--destination",
+                DESTINATION,
+                "--requires",
+                "Vendor/MyKit.xcframework",
+                "--timeout",
+                "120",
+            ]
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(native.sys, "platform", "darwin"),
+                patch.object(native.task_scope, "project_root", return_value=self.root),
+                patch.object(native.task_scope, "git_bytes", side_effect=[b"rev-ok", b""] * 2),
+                patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                patch.object(native.subprocess, "run", side_effect=fake_subprocess),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = native.main()
+
+            self.assertEqual(code, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["revision"], "rev-ok")
+            self.assertEqual(report["xcode"], "Xcode 16.2\nBuild 16C5032a")
+            self.assertEqual(report["xcode_exit"], 0)
+            self.assertEqual(report["passedTests"], 1)
+            self.assertEqual(report["failedTests"], 0)
+            self.assertEqual(report["totalTestCount"], 2)
+            self.assertFalse(derived.exists())
+            self.assertTrue((output / "xcodebuild.log").is_file())
+            self.assertTrue((output / "Tests.xcresult").is_dir())
+
+    def test_main_failures_zero_tests_build_failure_missing_requires_and_dirty_run(self):
+        base_argv = [
+            "native-check",
+            "--container",
+            "App.xcodeproj",
+            "--scheme",
+            "App",
+            "--destination",
+            DESTINATION,
+        ]
+
+        # 1. Missing --requires artifact fails before calling xcodebuild/xcrun.
+        stdout = io.StringIO()
+        with (
+            patch.object(sys, "argv", [*base_argv, "--requires", "Vendor/Missing.xcframework"]),
+            patch.object(native.sys, "platform", "darwin"),
+            patch.object(native.task_scope, "project_root", return_value=self.root),
+            patch.object(native.task_scope, "git_bytes", side_effect=[b"rev1", b""]),
+            patch.object(native.subprocess, "run") as run,
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = native.main()
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+        report = json.loads(stdout.getvalue())
+        self.assertFalse(report["passed"])
+        self.assertIn("Missing required local build artifacts: Vendor/Missing.xcframework", report["problem"])
+
+        # 2. Zero executed tests -> exit 1 and DerivedData cleaned up.
+        with tempfile.TemporaryDirectory(dir=self.results) as directory:
+            output = Path(directory)
+            derived = output / "DerivedData"
+            zero_summary = dict(SUCCESS, totalTestCount=0, passedTests=0, failedTests=0, skippedTests=0)
+
+            def fake_zero(command, **kwargs):
+                if command == ["/usr/bin/xcodebuild", "-version"]:
+                    return subprocess.CompletedProcess(command, 0, "Xcode 16.2", "")
+                if command[0] == "/usr/bin/xcodebuild":
+                    (derived / "Build").mkdir(parents=True)
+                    (output / "Tests.xcresult").mkdir()
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(command, 0, json.dumps(zero_summary), "")
+
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", base_argv),
+                patch.object(native.sys, "platform", "darwin"),
+                patch.object(native.task_scope, "project_root", return_value=self.root),
+                patch.object(native.task_scope, "git_bytes", side_effect=[b"rev1", b""] * 2),
+                patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                patch.object(native.subprocess, "run", side_effect=fake_zero),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = native.main()
+            self.assertEqual(code, 1)
+            report = json.loads(stdout.getvalue())
+            self.assertFalse(report["passed"])
+            self.assertIn("zero tests", report["problem"])
+            self.assertFalse(derived.exists())
+
+        # 3. Build failure (xcodebuild exit 65 with no result bundle) -> exit 1 & DerivedData cleaned.
+        with tempfile.TemporaryDirectory(dir=self.results) as directory:
+            output = Path(directory)
+            derived = output / "DerivedData"
+
+            def fake_build_fail(command, **kwargs):
+                if command == ["/usr/bin/xcodebuild", "-version"]:
+                    return subprocess.CompletedProcess(command, 0, "Xcode 16.2", "")
+                (derived / "Build").mkdir(parents=True)
+                kwargs["stdout"].write("error: compile failed\n")
+                return subprocess.CompletedProcess(command, 65)
+
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", base_argv),
+                patch.object(native.sys, "platform", "darwin"),
+                patch.object(native.task_scope, "project_root", return_value=self.root),
+                patch.object(native.task_scope, "git_bytes", side_effect=[b"rev1", b""]),
+                patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                patch.object(native.subprocess, "run", side_effect=fake_build_fail),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = native.main()
+            self.assertEqual(code, 1)
+            report = json.loads(stdout.getvalue())
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["xcode_exit"], 65)
+            self.assertIn("no result bundle", report["problem"])
+            self.assertFalse(derived.exists())
+
+        # 4. Checkout modified during the host run -> exit 1.
+        with tempfile.TemporaryDirectory(dir=self.results) as directory:
+            output = Path(directory)
+
+            def fake_ok(command, **kwargs):
+                if command == ["/usr/bin/xcodebuild", "-version"]:
+                    return subprocess.CompletedProcess(command, 0, "Xcode 16.2", "")
+                if command[0] == "/usr/bin/xcodebuild":
+                    (output / "Tests.xcresult").mkdir()
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(command, 0, json.dumps(SUCCESS), "")
+
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", base_argv),
+                patch.object(native.sys, "platform", "darwin"),
+                patch.object(native.task_scope, "project_root", return_value=self.root),
+                patch.object(
+                    native.task_scope, "git_bytes", side_effect=[b"rev1", b"", b"rev1", b" M App.swift\n"]
+                ),
+                patch.object(native.tempfile, "mkdtemp", return_value=str(output)),
+                patch.object(native.subprocess, "run", side_effect=fake_ok),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = native.main()
+            self.assertEqual(code, 1)
+            report = json.loads(stdout.getvalue())
+            self.assertFalse(report["passed"])
+            self.assertIn("checkout changed", report["problem"])
+
+    def test_main_rejects_invalid_destination_and_non_positive_timeout(self):
+        for extra in (
+            ["--destination", "platform=iOS Simulator,name=iPhone 16"],
+            ["--destination", DESTINATION, "--timeout", "0"],
+            ["--destination", DESTINATION, "--timeout", "-10"],
+        ):
+            argv = ["native-check", "--container", "App.xcodeproj", "--scheme", "App", *extra]
+            stderr = io.StringIO()
+            with (
+                self.subTest(extra=extra),
+                patch.object(sys, "argv", argv),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    native.main()
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("positive timeout", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

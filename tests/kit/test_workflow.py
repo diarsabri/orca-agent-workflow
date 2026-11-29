@@ -1,9 +1,12 @@
 """Test init/start through user commands; no model calls or Orca server."""
 
+import base64
 import importlib.util
 import io
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,159 @@ except ImportError:  # Windows: no pseudo-terminal module
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = os.environ.get("ORCA_AGENT_WORKFLOW_RUNTIME") or str(ROOT / "src")
 
+# Minimal C# 5 trampoline compiled once per Python interpreter on Windows using
+# the OS-bundled .NET Framework csc.exe so tests never depend on private
+# pip._vendor.distlib internals. Each <name>.exe delegates directly to its
+# sibling <name>.py via CreateProcessW (UseShellExecute = false, no cmd.exe).
+_WINDOWS_TRAMPOLINE_CS = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+internal static class Program
+{
+    private static string Quote(string arg)
+    {
+        if (arg.Length == 0)
+        {
+            return "\"\"";
+        }
+        bool needsQuotes = false;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '"')
+            {
+                needsQuotes = true;
+                break;
+            }
+        }
+        if (!needsQuotes)
+        {
+            return arg;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    public static int Main(string[] args)
+    {
+        string pythonExe = Encoding.UTF8.GetString(Convert.FromBase64String("__PYTHON_B64__"));
+        string scriptPath = Path.ChangeExtension(typeof(Program).Assembly.Location, ".py");
+        string[] allArgs = new string[args.Length + 1];
+        allArgs[0] = Quote(scriptPath);
+        for (int i = 0; i < args.Length; i++)
+        {
+            allArgs[i + 1] = Quote(args[i]);
+        }
+        ProcessStartInfo psi = new ProcessStartInfo();
+        psi.FileName = pythonExe;
+        psi.Arguments = string.Join(" ", allArgs);
+        psi.UseShellExecute = false;
+        using (Process proc = Process.Start(psi))
+        {
+            proc.WaitForExit();
+            return proc.ExitCode;
+        }
+    }
+}
+"""
+
+_WINDOWS_TRAMPOLINE_CACHE: dict[str, bytes | None] = {}
+
+
+def _find_windows_csc() -> str | None:
+    """Locate Windows' built-in .NET Framework C# compiler without third-party packages."""
+    windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    for subdir in ("Framework64", "Framework"):
+        candidate = Path(windir) / "Microsoft.NET" / subdir / "v4.0.30319" / "csc.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("csc")
+
+
+def _windows_trampoline_bytes(python_exe: str) -> bytes | None:
+    """Compile and cache a native Windows .exe trampoline for python_exe, or return None."""
+    if python_exe in _WINDOWS_TRAMPOLINE_CACHE:
+        return _WINDOWS_TRAMPOLINE_CACHE[python_exe]
+    csc = _find_windows_csc()
+    if not csc:
+        _WINDOWS_TRAMPOLINE_CACHE[python_exe] = None
+        return None
+    b64 = base64.b64encode(python_exe.encode("utf-8")).decode("ascii")
+    source = _WINDOWS_TRAMPOLINE_CS.replace("__PYTHON_B64__", b64)
+    with tempfile.TemporaryDirectory(prefix="orca-win-trampoline-") as directory:
+        temp = Path(directory)
+        cs_path = temp / "trampoline.cs"
+        exe_path = temp / "trampoline.exe"
+        cs_path.write_text(source, encoding="utf-8")
+        try:
+            result = subprocess.run(
+                [csc, "/nologo", "/optimize+", "/target:exe", f"/out:{exe_path}", str(cs_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            _WINDOWS_TRAMPOLINE_CACHE[python_exe] = None
+            return None
+        data = exe_path.read_bytes() if result.returncode == 0 and exe_path.is_file() else None
+    _WINDOWS_TRAMPOLINE_CACHE[python_exe] = data
+    return data
+
+
+def _public_distlib_launcher() -> bytes | None:
+    """Optional fallback using the public standalone distlib package (never pip._vendor)."""
+    try:
+        import distlib  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    machine = platform.machine().lower()
+    if "arm" in machine or "aarch64" in machine:
+        candidates = ("t64-arm.exe", "t64.exe")
+    elif sys.maxsize > 2**32:
+        candidates = ("t64.exe", "t32.exe")
+    else:
+        candidates = ("t32.exe", "t64.exe")
+    folder = Path(distlib.__file__).parent
+    for name in candidates:
+        launcher = folder / name
+        if launcher.is_file():
+            return launcher.read_bytes()
+    return None
+
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -30,6 +186,7 @@ class WorkflowTests(unittest.TestCase):
         self.target = self.base / "my-app"
         self.tools = self.base / "bin"
         self.tools.mkdir()
+        self._windows_cli_unavailable: str | None = None
         self.log = self.base / "calls.jsonl"
         self.env = dict(
             os.environ,
@@ -86,24 +243,34 @@ else:
 """)
 
     def fake_command(self, name, source):
-        """A fake CLI on PATH: a shebang script on POSIX; on Windows a real .exe built
-        like pip's console scripts (launcher + shebang + zipped __main__.py), because
-        workflow.py refuses batch launchers."""
+        """A fake CLI on PATH: a shebang script on POSIX; on Windows a native .exe
+        trampoline compiled once via Windows' built-in .NET Framework csc.exe (falling
+        back to standalone public distlib if installed), because workflow.py refuses
+        batch launchers and tests must not rely on private pip._vendor internals."""
         if os.name != "nt":
             path = self.tools / name
-            path.write_text("#!" + sys.executable + "\n" + source)
+            path.write_text("#!" + sys.executable + "\n" + source, encoding="utf-8")
             path.chmod(0o755)
             return
-        try:
-            from pip._vendor import distlib
-        except ImportError:
-            self.skipTest("Building fake Windows CLIs needs pip's bundled launcher")
-        launcher = (Path(distlib.__file__).parent / "t64.exe").read_bytes()
-        payload = io.BytesIO()
-        with zipfile.ZipFile(payload, "w") as archive:
-            archive.writestr("__main__.py", source)
-        shebang = f'#!"{sys.executable}"\r\n'.encode()
-        (self.tools / f"{name}.exe").write_bytes(launcher + shebang + payload.getvalue())
+        trampoline = _windows_trampoline_bytes(sys.executable)
+        if trampoline is not None:
+            (self.tools / f"{name}.py").write_text(source, encoding="utf-8")
+            (self.tools / f"{name}.exe").write_bytes(trampoline)
+            return
+        launcher = _public_distlib_launcher()
+        if launcher is not None:
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                archive.writestr("__main__.py", source)
+            shebang = f'#!"{sys.executable}"\r\n'.encode()
+            (self.tools / f"{name}.exe").write_bytes(launcher + shebang + payload.getvalue())
+            return
+        # Keep non-executing readiness/dry-run tests running; tests that actually invoke
+        # fake CLIs skip cleanly in require_executable_fixtures().
+        (self.tools / f"{name}.exe").write_bytes(b"")
+        self._windows_cli_unavailable = (
+            "Building fake Windows .exe CLIs requires .NET Framework csc.exe or standalone distlib"
+        )
 
     def command(self, script, *args):
         return subprocess.run(
@@ -154,6 +321,8 @@ else:
             subprocess.run(["git", "-C", str(self.target), *args], check=True, capture_output=True)
 
     def require_executable_fixtures(self):
+        if os.name == "nt" and self._windows_cli_unavailable:
+            self.skipTest(self._windows_cli_unavailable)
         if os.name != "nt" and not os.access(self.tools / "orca", os.X_OK):
             self.skipTest("Temporary mount is noexec; fake CLI launch coverage runs on host/CI.")
 
@@ -802,6 +971,61 @@ else:
         self.assertIn("Missing workflow file: AGENTS.md", joined)
         self.assertIn("Missing workflow file: CLAUDE.md", joined)
         self.assertIn("Missing workflow file: .agents/WORKFLOW.md", joined)
+
+    def test_windows_fake_command_strategy_uses_trampoline_and_clean_fallbacks(self):
+        # 1. Primary strategy: csc.exe trampoline writes sibling .py and .exe without pip internals.
+        with (
+            patch.object(os, "name", "nt"),
+            patch(f"{__name__}._windows_trampoline_bytes", return_value=b"MZ-trampoline"),
+        ):
+            self.fake_command("demo_trampoline", "print('ok')\n")
+        self.assertEqual((self.tools / "demo_trampoline.exe").read_bytes(), b"MZ-trampoline")
+        self.assertEqual(
+            (self.tools / "demo_trampoline.py").read_text(encoding="utf-8"), "print('ok')\n"
+        )
+        self.assertIsNone(self._windows_cli_unavailable)
+
+        # 2. Secondary fallback: standalone public distlib launcher + zipped __main__.py.
+        with (
+            patch.object(os, "name", "nt"),
+            patch(f"{__name__}._windows_trampoline_bytes", return_value=None),
+            patch(f"{__name__}._public_distlib_launcher", return_value=b"MZ-distlib"),
+        ):
+            self.fake_command("demo_distlib", "print('from-distlib')\n")
+        raw = (self.tools / "demo_distlib.exe").read_bytes()
+        self.assertTrue(raw.startswith(b"MZ-distlib#!"))
+        self.assertIn(b"__main__.py", raw)
+
+        # 3. Clean fallback when neither csc.exe nor distlib exists: skips only on execution.
+        with (
+            patch.object(os, "name", "nt"),
+            patch(f"{__name__}._windows_trampoline_bytes", return_value=None),
+            patch(f"{__name__}._public_distlib_launcher", return_value=None),
+        ):
+            self.fake_command("demo_missing", "print('unused')\n")
+            self.assertTrue((self.tools / "demo_missing.exe").is_file())
+            self.assertIsNotNone(self._windows_cli_unavailable)
+            with self.assertRaises(unittest.SkipTest):
+                self.require_executable_fixtures()
+
+        # 4. _windows_trampoline_bytes invokes csc.exe once and caches per interpreter.
+        fake_cache: dict[str, bytes | None] = {}
+
+        def fake_csc(argv, **_kwargs):
+            out_flag = next(a for a in argv if a.startswith("/out:"))
+            Path(out_flag.split(":", 1)[1]).write_bytes(b"MZ-compiled")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            patch(f"{__name__}._WINDOWS_TRAMPOLINE_CACHE", fake_cache),
+            patch(f"{__name__}._find_windows_csc", return_value=r"C:\Windows\csc.exe"),
+            patch.object(subprocess, "run", side_effect=fake_csc) as run,
+        ):
+            first = _windows_trampoline_bytes(r"C:\Python311\python.exe")
+            second = _windows_trampoline_bytes(r"C:\Python311\python.exe")
+        self.assertEqual(first, b"MZ-compiled")
+        self.assertEqual(second, b"MZ-compiled")
+        run.assert_called_once()
 
 
 if __name__ == "__main__":

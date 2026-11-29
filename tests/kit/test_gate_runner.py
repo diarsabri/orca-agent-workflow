@@ -491,6 +491,238 @@ class GateRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "local Docker"):
                     runner.ensure_local_docker()
 
+    def test_main_builds_missing_image_and_runs_self_test_and_checks_with_isolation(self):
+        self.addCleanup(setattr, runner, "DOCKER", runner.DOCKER)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = {
+                "dockerfile": "docker/gate.Dockerfile",
+                "inputs": ["requirements.txt"],
+                "timeout_seconds": 60,
+                "memory": "1g",
+                "work_tmpfs_size": "512m",
+            }
+            files = {
+                "docker/gate.Dockerfile": b"FROM python:3.11-slim\n",
+                "requirements.txt": b"example==1.0.0\n",
+            }
+            expected_tag = runner.image_tag(config, files)
+            docker_calls = []
+            build_context_files = {}
+
+            def fake_run(argv, **kwargs):
+                docker_calls.append((argv, kwargs))
+                if argv[1:3] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(argv, 1)
+                if argv[1] == "build":
+                    context_dir = Path(argv[-1])
+                    for rel in files:
+                        build_context_files[rel] = (context_dir / rel).read_bytes()
+                    return subprocess.CompletedProcess(argv, 0)
+                return subprocess.CompletedProcess(argv, 0)
+
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD", "--self-test", "pytest -q"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+                patch.object(runner, "ensure_local_docker"),
+                patch.object(runner, "trusted_config", return_value=(config, files)) as trusted,
+                patch.object(runner, "checkout_archive", return_value=b"tar-snapshot"),
+                patch.object(runner.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = runner.main()
+
+            self.assertEqual(code, 0)
+            trusted.assert_called_once_with(root, "HEAD")
+            self.assertEqual(build_context_files, files)
+            build_calls = [argv for argv, _ in docker_calls if argv[1] == "build"]
+            self.assertEqual(len(build_calls), 1)
+            self.assertEqual(build_calls[0][build_calls[0].index("-t") + 1], expected_tag)
+
+            run_calls = [(argv, kw) for argv, kw in docker_calls if argv[1] == "run"]
+            rm_calls = [argv for argv, _ in docker_calls if argv[1] == "rm"]
+            self.assertEqual(len(run_calls), 4)  # 3 self-test probes + 1 user command
+            self.assertEqual(len(rm_calls), 4)
+            for argv, kwargs in run_calls:
+                self.assertEqual(argv[argv.index("--network") + 1], "none")
+                self.assertIn("--read-only", argv)
+                self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
+                self.assertEqual(argv[argv.index("--security-opt") + 1], "no-new-privileges")
+                self.assertEqual(argv[argv.index("--user") + 1], "10001:10001")
+                self.assertEqual(argv[argv.index("--memory") + 1], "1g")
+                tmpfs_args = [argv[i + 1] for i, flag in enumerate(argv) if flag == "--tmpfs"]
+                self.assertIn(
+                    f"{runner.GATE_HOME}:rw,nosuid,nodev,size=256m,uid=10001,gid=10001",
+                    tmpfs_args,
+                )
+                self.assertIn(
+                    "/work:rw,nosuid,nodev,size=512m,uid=10001,gid=10001",
+                    tmpfs_args,
+                )
+                self.assertIn(f"export HOME={runner.GATE_HOME}", argv[argv.index("-c") + 1])
+                self.assertEqual(kwargs["input"], b"tar-snapshot")
+            self.assertEqual(run_calls[-1][0][-1], "pytest -q")
+            out = stdout.getvalue()
+            self.assertIn("Building trusted gate image", out)
+            self.assertIn("Gate self-test: PASS", out)
+            self.assertIn("Gate: pytest -q", out)
+
+    def test_main_reuses_cached_image_and_honors_gate_deps_ref_env(self):
+        self.addCleanup(setattr, runner, "DOCKER", runner.DOCKER)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = {"dockerfile": "Dockerfile", "inputs": [], "timeout_seconds": 30}
+            files = {"Dockerfile": b"FROM python:3.11-slim\n"}
+            docker_calls = []
+
+            def fake_run(argv, **kwargs):
+                docker_calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (
+                patch.dict(runner.os.environ, {"GATE_DEPS_REF": "origin/release"}),
+                patch.object(sys, "argv", ["run_gates", "python3 -m unittest"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+                patch.object(runner, "ensure_local_docker"),
+                patch.object(runner, "trusted_config", return_value=(config, files)) as trusted,
+                patch.object(runner, "checkout_archive", return_value=b"snap"),
+                patch.object(runner.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = runner.main()
+
+            self.assertEqual(code, 0)
+            trusted.assert_called_once_with(root, "origin/release")
+            self.assertFalse(any(argv[1] == "build" for argv in docker_calls))
+            self.assertEqual(sum(argv[1] == "run" for argv in docker_calls), 1)
+
+    def test_main_error_exits_for_missing_docker_missing_checks_build_and_run_failures(self):
+        self.addCleanup(setattr, runner, "DOCKER", runner.DOCKER)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = {"dockerfile": "Dockerfile", "inputs": [], "timeout_seconds": 30}
+            files = {"Dockerfile": b"FROM python:3.11-slim\n"}
+
+            # Missing docker on POSIX.
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD", "--self-test"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value=None),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("docker was not found on PATH", stderr.getvalue())
+
+            # Missing docker.exe on Windows.
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD", "--self-test"]),
+                patch.object(runner.task_scope, "WINDOWS", True),
+                patch.object(runner.task_scope, "git_executable", return_value="git.exe"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(
+                    runner.task_scope,
+                    "host_executable",
+                    side_effect=FileNotFoundError("docker.exe missing"),
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("docker.exe was not found on PATH", stderr.getvalue())
+
+            # Neither --self-test nor commands provided.
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+                patch.object(runner, "ensure_local_docker"),
+                patch.object(runner, "trusted_config", return_value=(config, files)),
+                patch.object(runner, "checkout_archive", return_value=b"snap"),
+                patch.object(
+                    runner.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["docker"], 0),
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("Provide at least one check or --self-test", stderr.getvalue())
+
+            # docker build fails -> exits 1 cleanly.
+            def fail_build(argv, **kwargs):
+                if argv[1:3] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(argv, 1)
+                raise subprocess.CalledProcessError(1, argv)
+
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD", "--self-test"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+                patch.object(runner, "ensure_local_docker"),
+                patch.object(runner, "trusted_config", return_value=(config, files)),
+                patch.object(runner.subprocess, "run", side_effect=fail_build),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("gate-sandbox:", stderr.getvalue())
+
+            # docker run fails with non-zero exit -> exits 1 and cleans up owned container.
+            cleanup_calls = []
+
+            def fail_run(argv, **kwargs):
+                if argv[1:3] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(argv, 0)
+                if argv[1] == "run":
+                    return subprocess.CompletedProcess(argv, 2)
+                if argv[1] == "rm":
+                    cleanup_calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
+
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_gates", "--ref", "HEAD", "false"]),
+                patch.object(runner.task_scope, "WINDOWS", False),
+                patch.object(runner.task_scope, "git_executable", return_value="/usr/bin/git"),
+                patch.object(runner.subprocess, "check_output", return_value=str(root) + "\n"),
+                patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+                patch.object(runner, "ensure_local_docker"),
+                patch.object(runner, "trusted_config", return_value=(config, files)),
+                patch.object(runner, "checkout_archive", return_value=b"snap"),
+                patch.object(runner.subprocess, "run", side_effect=fail_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("Gate exited 2: false", stderr.getvalue())
+            self.assertEqual(len(cleanup_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
