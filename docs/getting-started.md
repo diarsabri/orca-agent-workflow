@@ -2,6 +2,8 @@
 
 Start with a small change in a project you already know. Pick something you can recognize when it works, such as adding a weekly total to a habit tracker.
 
+For a catalog of all 6 skills, see [skills.md](skills.md). For the exact 27-file layout and CLI commands added to your repo, see [installed-files.md](installed-files.md).
+
 ## 1. Set up the workflow once
 
 Open your project in Claude Code, Codex, or OpenCode. Paste this message:
@@ -32,4 +34,4 @@ The coordinator runs the project’s checks and arranges a fresh review. Ask it 
 
 When you’re satisfied, you decide whether to **merge** the change, which adds it to the main version of your project.
 
-[Documentation index](README.md)
+[Documentation index](README.md) · [Skills guide](skills.md) · [Installed files & CLI](installed-files.md)

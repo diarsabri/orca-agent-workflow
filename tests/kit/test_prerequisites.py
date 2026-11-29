@@ -3,8 +3,10 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -115,6 +117,84 @@ class PrerequisiteTests(unittest.TestCase):
             code = helper.main()
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(output.getvalue())["ready_for_orca_tasks"])
+
+    def test_windows_adopt_refuses_batch_launchers_and_trailing_dot_variants(self):
+        for launcher in (
+            r"C:\Orca\orca.cmd",
+            r"C:\Orca\orca.BAT",
+            r"C:\Orca\orca.cmd.",
+            r"C:\Orca\orca.bat ",
+        ):
+            with (
+                self.subTest(launcher=launcher),
+                patch.object(helper, "WINDOWS", True),
+                patch.object(helper.shutil, "which", return_value=launcher),
+                patch.object(helper.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "batch launcher"):
+                    helper.prerequisites(True)
+                run.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            batch_dir = base / "batch"
+            native_dir = base / "native"
+            batch_dir.mkdir()
+            native_dir.mkdir()
+            (batch_dir / "orca.cmd").write_text("@echo off\r\n")
+            (native_dir / "orca.exe").write_bytes(b"native")
+            with (
+                patch.object(helper, "WINDOWS", True),
+                patch.dict(os.environ, {"PATH": os.pathsep.join([str(batch_dir), str(native_dir)])}),
+                patch.object(helper.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "batch launcher"):
+                    helper.orca_executable()
+                run.assert_not_called()
+
+    def test_windows_adopt_avoids_cwd_shadowing_and_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            decoy_cwd = base / "cwd"
+            outside = base / "outside"
+            decoy_cwd.mkdir()
+            outside.mkdir()
+            (decoy_cwd / "orca.exe").write_bytes(b"decoy")
+            (outside / "orca.exe").write_bytes(b"real")
+            old_cwd = Path.cwd()
+            os.chdir(decoy_cwd)
+            self.addCleanup(os.chdir, old_cwd)
+            with (
+                patch.object(helper, "WINDOWS", True),
+                patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(outside)])}),
+            ):
+                self.assertEqual(helper.orca_executable(), str(outside / "orca.exe"))
+            with (
+                patch.object(helper, "WINDOWS", True),
+                patch.dict(os.environ, {"PATH": os.pathsep.join(["", "."])}),
+            ):
+                self.assertIsNone(helper.orca_executable())
+
+    def test_bootstrap_guards_against_missing_orca_before_open(self):
+        initial = {
+            "orca": {"installed": True, "app_running": False},
+            "ready_for_orca_tasks": False,
+        }
+        after = {
+            "orca": {"installed": False, "app_running": None},
+            "ready_for_orca_tasks": False,
+        }
+        with (
+            patch.object(helper, "prerequisites", side_effect=[initial, after]),
+            patch.object(helper, "orca_executable", return_value=None),
+            patch.object(helper.subprocess, "run") as run,
+        ):
+            result = helper.bootstrap(True)
+        self.assertFalse(result["ready_for_orca_tasks"])
+        self.assertEqual(result["actions"], [])
+        self.assertTrue(result["remaining_steps"])
+        self.assertIn("not available on PATH", result["remaining_steps"][0])
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

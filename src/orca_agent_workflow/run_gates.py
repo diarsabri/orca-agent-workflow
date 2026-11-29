@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -20,6 +21,41 @@ from pathlib import Path
 from orca_agent_workflow import task_scope
 
 DOCKER = "docker"  # an absolute path on Windows; see main()
+GATE_HOME = posixpath.join("/home", "gate")
+SIZE_LIMIT_RE = re.compile(r"[1-9][0-9]*[mg]", re.ASCII)
+# Secret and local-state paths excluded from gate snapshots even when tracked.
+SNAPSHOT_EXCLUDED_DIRS = {".git", ".aws", ".ssh", ".tmp", ".gnupg"}
+SNAPSHOT_EXCLUDED_FILES = {
+    ".npmrc",
+    ".netrc",
+    ".pgpass",
+    ".pypirc",
+    ".credentials",
+    ".git-credentials",
+}
+SNAPSHOT_EXCLUDED_PREFIXES = (".env", "id_rsa", "id_ed25519", "id_ecdsa")
+# Backup/key/dump patterns excluded only when untracked so committed project
+# fixtures (e.g. data/, test certs, sample dumps) remain available to checks.
+UNTRACKED_EXCLUDED_ROOTS = {"backups", "dumps"}
+UNTRACKED_EXCLUDED_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".bak",
+    ".backup",
+    ".dump",
+    ".sql.gz",
+    ".sql.bz2",
+    ".sql.xz",
+    ".sql.zst",
+)
+
+
+def _validate_size_limit(value: object, field: str) -> str:
+    if not isinstance(value, str) or not SIZE_LIMIT_RE.fullmatch(value):
+        raise ValueError(f"Gate {field} must be a positive m/g limit")
+    return value
 
 
 def git(root: Path, *args: str) -> bytes:
@@ -42,12 +78,12 @@ def default_dockerfile(root: Path, commit: str) -> bytes:
 def trusted_config(root: Path, ref: str) -> tuple[dict, dict[str, bytes]]:
     # Freeze ref to a full commit before reading config, Dockerfile or inputs.
     commit = git(root, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
-    config_data, workflow = task_scope.base_config(root, commit)
+    _, workflow = task_scope.base_config(root, commit)
     config = dict(workflow.get("gates") or {})
     inputs = config.get("inputs", [])
     if not isinstance(inputs, list):
         raise ValueError("Unsupported gate configuration")
-    files = {task_scope.CONFIG: config_data}
+    files: dict[str, bytes] = {}
     if config.get("dockerfile") is None:
         # The pinned runtime's standard-library image; a project names its own to change it.
         if "Dockerfile" in inputs:
@@ -65,9 +101,22 @@ def trusted_config(root: Path, ref: str) -> tuple[dict, dict[str, bytes]]:
     timeout = config.get("timeout_seconds", 900)
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValueError("Gate timeout must be an integer from 1 to 3600 seconds")
-    if not re.fullmatch(r"[1-9][0-9]*[mg]", config.get("memory", "2g")):
-        raise ValueError("Gate memory must be a positive m/g limit")
+    _validate_size_limit(config.get("memory", "2g"), "memory")
+    _validate_size_limit(config.get("work_tmpfs_size", "512m"), "work_tmpfs_size")
     return config, files
+
+
+def image_tag(config: dict, files: dict[str, bytes]) -> str:
+    """Content-addressed tag from the Dockerfile path/content and declared build inputs."""
+    dockerfile = config["dockerfile"]
+    inputs = config.get("inputs", [])
+    build_paths = [dockerfile, *inputs]
+    digest = hashlib.sha256()
+    digest.update(b"dockerfile\0" + dockerfile.encode() + b"\0")
+    for path in sorted(set(build_paths)):
+        data = files[path]
+        digest.update(path.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
+    return "orca-workflow-gates:" + digest.hexdigest()[:20]
 
 
 def default_ref(root: Path) -> str:
@@ -81,38 +130,150 @@ def default_ref(root: Path) -> str:
     return ref
 
 
-def index_modes(root: Path) -> dict[str, int]:
-    """Executable bits as Git records them; Windows working trees do not carry them."""
-    modes = {}
+def index_entries(root: Path) -> dict[str, str]:
+    """Git index mode strings (e.g. '100644', '100755', '120000', '160000') by path."""
+    entries: dict[str, str] = {}
     for entry in git(root, "ls-files", "-s", "-z").split(b"\0"):
         if entry:
             meta, name = entry.split(b"\t", 1)
-            modes[name.decode()] = 0o755 if meta.startswith(b"100755") else 0o644
-    return modes
+            entries[name.decode()] = meta.split(b" ", 1)[0].decode()
+    return entries
+
+
+def index_modes(root: Path) -> dict[str, int]:
+    """Executable bits as Git records them; Windows working trees do not carry them."""
+    return {
+        name: 0o755 if mode == "100755" else 0o644
+        for name, mode in index_entries(root).items()
+    }
+
+
+def snapshot_exclusion_reason(name: str, *, tracked: bool = False) -> str | None:
+    """Return why a checkout path must be omitted from a gate snapshot, or None to include."""
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+        return "unsafe path"
+    if Path(name).is_absolute() or any(s in ("", ".", "..") for s in name.split("/")):
+        return "unsafe path"
+    if task_scope.WINDOWS:
+        for segment in name.split("/"):
+            if task_scope.windows_name_problem(segment):
+                return "unsafe Windows path"
+    parts = tuple(s.casefold() for s in name.split("/"))
+    if any(s in SNAPSHOT_EXCLUDED_DIRS for s in parts):
+        return "secret or local-state directory"
+    if any(
+        s in SNAPSHOT_EXCLUDED_FILES or s.startswith(SNAPSHOT_EXCLUDED_PREFIXES)
+        for s in parts
+    ):
+        return "secret or credential file"
+    if not tracked:
+        if parts[0] in UNTRACKED_EXCLUDED_ROOTS:
+            return "untracked local data root"
+        if any(s.endswith(UNTRACKED_EXCLUDED_SUFFIXES) for s in parts):
+            return "untracked key or backup file"
+    return None
+
+
+def _safe_symlink_target(root: Path, name: str, path: Path) -> tuple[str, str | None]:
+    """Validate that a symlink is relative and stays strictly within root.
+
+    Returns (posix_linkname, resolved_relative_posix_or_None_if_root).
+    Raises ValueError for absolute, escaping, or invalid symlinks.
+    """
+    error = f"Gate snapshots support regular files and safe relative symlinks only: {name}"
+    raw = os.readlink(path)
+    if not raw or "\x00" in raw:
+        raise ValueError(error)
+    if task_scope.WINDOWS:
+        if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+            raise ValueError(error)
+        linkname = raw.replace("\\", "/")
+    else:
+        if "\\" in raw or raw.startswith("/"):
+            raise ValueError(error)
+        linkname = raw
+    if Path(linkname).is_absolute():
+        raise ValueError(error)
+    parts = name.split("/")[:-1]
+    for segment in linkname.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                raise ValueError(error)
+            parts.pop()
+        else:
+            parts.append(segment)
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(error) from exc
+    if not resolved.is_relative_to(root):
+        raise ValueError(error)
+    rel = resolved.relative_to(root).as_posix()
+    return linkname, None if rel == "." else rel
 
 
 def checkout_archive(root: Path) -> bytes:
-    """Copy only selected regular checkout files; omit metadata and credentials."""
+    """Copy regular checkout files and safe relative symlinks; omit secrets and submodules."""
+    root = root.resolve()
     names = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard").split(b"\0")
-    modes = index_modes(root)
+    entries = index_entries(root)
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
         for raw in sorted(set(names)):
             if not raw:
                 continue
             name = raw.decode()
-            try:
-                task_scope.relative(name)
-            except ValueError:
-                continue  # credential-shaped paths and local data roots are omitted
+            git_mode = entries.get(name)
+            tracked = git_mode is not None
+            if git_mode == "160000":
+                print(
+                    f"gate-sandbox: warning: skipping git submodule in gate snapshot: {name}",
+                    file=sys.stderr,
+                )
+                continue
+            reason = snapshot_exclusion_reason(name, tracked=tracked)
+            if reason is not None:
+                if tracked:
+                    print(
+                        f"gate-sandbox: warning: omitted tracked file from gate snapshot: {name} ({reason})",
+                        file=sys.stderr,
+                    )
+                continue
             path = root / name
             if not path.exists() and not path.is_symlink():
                 continue
+            if path.parent.resolve() != path.parent:
+                raise ValueError(
+                    f"Gate snapshots support regular files and safe relative symlinks only: {name}"
+                )
+            if path.is_symlink():
+                linkname, target_rel = _safe_symlink_target(root, name, path)
+                if target_rel is not None:
+                    target_reason = snapshot_exclusion_reason(
+                        target_rel, tracked=target_rel in entries
+                    )
+                    if target_reason is not None:
+                        if tracked:
+                            print(
+                                f"gate-sandbox: warning: omitted tracked symlink to excluded path: {name} -> {linkname} ({target_reason})",
+                                file=sys.stderr,
+                            )
+                        continue
+                info = tarfile.TarInfo(name=name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = linkname
+                info.mode = 0o777
+                archive.addfile(info)
+                continue
             if path.resolve() != path or not path.is_file():
-                raise ValueError(f"Gate snapshots support regular files only: {name}")
+                raise ValueError(
+                    f"Gate snapshots support regular files and safe relative symlinks only: {name}"
+                )
             info = archive.gettarinfo(path, arcname=name)
-            if name in modes:
-                info.mode = modes[name]
+            if tracked:
+                info.mode = 0o755 if git_mode == "100755" else 0o644
             elif task_scope.WINDOWS:
                 info.mode = 0o644  # untracked and no executable bit to read
             with path.open("rb") as data:
@@ -120,20 +281,39 @@ def checkout_archive(root: Path) -> bytes:
     return stream.getvalue()
 
 
+def is_local_docker_endpoint(endpoint: object) -> bool:
+    """True only for local Unix socket or local Windows named pipe endpoints."""
+    if not isinstance(endpoint, str) or any(c in endpoint for c in "\x00\r\n"):
+        return False
+    if endpoint.startswith("unix://"):
+        path = endpoint[len("unix://") :]
+        return path.startswith("/") and len(path) > 1
+    if endpoint.startswith("npipe://"):
+        path = endpoint[len("npipe://") :]
+        return path.startswith(("//./pipe/", "./pipe/")) and len(path.rsplit("/", 1)[-1]) > 0
+    return False
+
+
 def ensure_local_docker() -> None:
     host = os.environ.get("DOCKER_HOST")
-    if host and not host.startswith(("unix://", "npipe://")):
-        raise ValueError("This starter runs gates only on a local Docker endpoint")
+    if host is not None and host != "":
+        if not is_local_docker_endpoint(host):
+            raise ValueError("This starter runs gates only on a local Docker endpoint")
+        return
     result = subprocess.run(
         [DOCKER, "context", "inspect"], capture_output=True, text=True, check=True
     )
     contexts = json.loads(result.stdout)
+    if not isinstance(contexts, list) or not contexts:
+        raise ValueError("This starter runs gates only on a local Docker endpoint")
     endpoint = contexts[0]["Endpoints"]["docker"]["Host"]
-    if not endpoint.startswith(("unix://", "npipe://")):
+    if not is_local_docker_endpoint(endpoint):
         raise ValueError("This starter runs gates only on a local Docker endpoint")
 
 
 def run_gate(tag: str, snapshot: bytes, command: str, config: dict) -> None:
+    memory = _validate_size_limit(config.get("memory", "2g"), "memory")
+    work_tmpfs_size = _validate_size_limit(config.get("work_tmpfs_size", "512m"), "work_tmpfs_size")
     name = "orca-gate-" + uuid.uuid4().hex
     args = [
         DOCKER,
@@ -152,19 +332,21 @@ def run_gate(tag: str, snapshot: bytes, command: str, config: dict) -> None:
         "--user",
         "10001:10001",
         "--memory",
-        config.get("memory", "2g"),
+        memory,
         "--pids-limit",
         "256",
         "--cpus",
         "2",
         "--tmpfs",
-        "/work:rw,nosuid,nodev,size=512m,uid=10001,gid=10001",
+        f"/work:rw,nosuid,nodev,size={work_tmpfs_size},uid=10001,gid=10001",
+        "--tmpfs",
+        f"{GATE_HOME}:rw,nosuid,nodev,size=256m,uid=10001,gid=10001",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
         tag,
         "sh",
         "-c",
-        'tar --no-same-owner -xf - -C /work && cd /work && exec sh -c "$1"',
+        f'[ -w "${{HOME:-/}}" ] || export HOME={GATE_HOME}; tar --no-same-owner -xf - -C /work && cd /work && exec sh -c "$1"',
         "sh",
         command,
     ]
@@ -209,10 +391,7 @@ def main() -> int:
             raise ValueError("docker was not found on PATH; install and start Docker Desktop")
         ensure_local_docker()
         config, files = trusted_config(root, args.ref or default_ref(root))
-        digest = hashlib.sha256()
-        for path, data in sorted(files.items()):
-            digest.update(path.encode() + b"\0" + data)
-        tag = "orca-workflow-gates:" + digest.hexdigest()[:20]
+        tag = image_tag(config, files)
         if subprocess.run(
             [DOCKER, "image", "inspect", tag],
             stdout=subprocess.DEVNULL,

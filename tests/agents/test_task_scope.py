@@ -17,7 +17,7 @@ sys.path.insert(
     os.environ.get("ORCA_AGENT_WORKFLOW_RUNTIME")
     or str(Path(__file__).resolve().parents[2] / "src"),
 )
-from orca_agent_workflow import __version__
+from orca_agent_workflow import __version__, executables
 from orca_agent_workflow import task_scope as module
 
 # The checkout these tests run in: the kit, or a project whose runtime they test.
@@ -488,6 +488,7 @@ class TaskScopeTests(unittest.TestCase):
                 r"C:\Orca\orca.cmd",
                 r"C:\Orca\orca.BAT",
                 r"C:\Orca\orca.cmd.",
+                r"C:\Orca\orca.bat ",
                 "orca.exe",
             ):
                 environment = {"ORCA_CLI": launcher}
@@ -501,17 +502,173 @@ class TaskScopeTests(unittest.TestCase):
     def test_host_programs_never_resolve_inside_the_checkout_or_relative_path(self):
         planted = self.root / "bin"
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        for folder in (planted, outside):
+        decoy_cwd = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for folder in (planted, outside, decoy_cwd):
             folder.mkdir(exist_ok=True)
             (folder / "docker.exe").write_bytes(b"")
-        search = os.pathsep.join(["bin", str(planted), str(outside)])
-        with patch.dict(os.environ, {"PATH": search}):
+        search = os.pathsep.join(["", ".", "bin", str(planted), str(outside)])
+        old_cwd = Path.cwd()
+        os.chdir(decoy_cwd)
+        self.addCleanup(os.chdir, old_cwd)
+        with patch.object(module, "WINDOWS", True), patch.dict(os.environ, {"PATH": search}):
             self.assertEqual(
                 module.host_executable("docker", self.root), str(outside / "docker.exe")
             )
-        with patch.dict(os.environ, {"PATH": os.pathsep.join(["bin", str(planted)])}):
+            self.assertEqual(
+                executables.host_executable("docker", self.root, windows=True),
+                str(outside / "docker.exe"),
+            )
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "bin", str(planted)])}),
+        ):
             with self.assertRaises(FileNotFoundError):
                 module.host_executable("docker", self.root)
+
+        # POSIX: require executable bit and ignore CWD / relative / checkout paths.
+        nonexec = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (nonexec / "docker").write_text("#!/bin/sh\n")
+        (nonexec / "docker").chmod(0o644)
+        (planted / "docker").write_text("#!/bin/sh\n")
+        (planted / "docker").chmod(0o755)
+        (decoy_cwd / "docker").write_text("#!/bin/sh\n")
+        (decoy_cwd / "docker").chmod(0o755)
+        real = outside / "docker"
+        real.write_text("#!/bin/sh\n")
+        real.chmod(0o755)
+        posix_search = os.pathsep.join(["", ".", str(planted), str(nonexec), str(outside)])
+        access_cm = (
+            patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+            if os.name == "nt" or not os.access(real, os.X_OK)
+            else patch.object(os, "access", wraps=os.access)
+        )
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": posix_search}),
+            access_cm,
+        ):
+            self.assertEqual(module.host_executable("docker", self.root), str(real))
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(nonexec)])}),
+            access_cm,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                module.host_executable("docker", self.root)
+
+    def test_windows_claude_executable_refuses_batch_shims_and_recommends_native_exe(self):
+        native_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (native_dir / "claude.exe").write_bytes(b"native")
+        for shim_name in ("claude.cmd", "claude.bat", "claude.CMD", "claude.cmd.", "claude.bat "):
+            batch_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            try:
+                (batch_dir / shim_name).write_text("@echo off\r\n")
+            except OSError:
+                continue  # Windows NTFS disallows creating literal trailing-dot/space filenames
+            search = os.pathsep.join([str(batch_dir), str(native_dir)])
+            with (
+                self.subTest(shim=shim_name),
+                patch.object(module, "WINDOWS", True),
+                patch.dict(os.environ, {"PATH": search}),
+            ):
+                with self.assertRaisesRegex(ValueError, r"batch launcher.*native claude\.exe"):
+                    module.claude_executable(self.root)
+                with self.assertRaisesRegex(ValueError, r"batch launcher.*native claude\.exe"):
+                    executables.claude_executable(self.root, windows=True)
+        # Trailing-dot/space variants are also rejected directly via reject_batch_launcher.
+        for candidate in (
+            r"C:\Tools\claude.cmd",
+            r"C:\Tools\claude.bat",
+            r"C:\Tools\claude.cmd.",
+            r"C:\Tools\claude.bat ",
+            r"C:\Tools\orca.CMD. ",
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(ValueError, "batch launcher"):
+                    executables.reject_batch_launcher(candidate, "claude", windows=True)
+        # Native claude.exe outside the checkout succeeds even if a decoy sits in checkout/CWD.
+        planted = self.root / "bin"
+        planted.mkdir(exist_ok=True)
+        (planted / "claude.exe").write_bytes(b"planted")
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(native_dir)])}),
+        ):
+            self.assertEqual(module.claude_executable(self.root), str(native_dir / "claude.exe"))
+
+    def test_posix_git_executable_resolves_via_safe_path_not_hardcoded_usr_bin(self):
+        planted = self.root / "bin"
+        planted.mkdir(exist_ok=True)
+        nonexec_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        custom_bin = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for path, mode in (
+            (planted / "git", 0o755),
+            (nonexec_dir / "git", 0o644),
+            (custom_bin / "git", 0o755),
+        ):
+            path.write_text("#!/bin/sh\n")
+            path.chmod(mode)
+        real = custom_bin / "git"
+        access_cm = (
+            patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+            if os.name == "nt" or not os.access(real, os.X_OK)
+            else patch.object(os, "access", wraps=os.access)
+        )
+        # PATH has no /usr/bin at all (simulating NixOS / Homebrew-only git).
+        search = os.pathsep.join(["", ".", str(planted), str(nonexec_dir), str(custom_bin)])
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": search}),
+            access_cm,
+        ):
+            self.assertEqual(module.git_executable(self.root), str(real))
+            self.assertEqual(executables.git_executable(self.root, windows=False), str(real))
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(nonexec_dir)])}),
+            access_cm,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                module.git_executable(self.root)
+
+    def test_standalone_frozen_task_scope_runs_without_package_under_python_I(self):
+        _, bundle, _ = self.prepared()
+        frozen = bundle / "task_scope.py"
+        probe_script = (
+            "import importlib.util, os, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('frozen_ts', sys.argv[1])\n"
+            "ts = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(ts)\n"
+            "assert ts._executables is None, 'expected standalone fallback under -I'\n"
+            "ts.WINDOWS = True\n"
+            "for bad in (r'C:\\Tools\\claude.cmd.', r'C:\\Tools\\orca.bat '):\n"
+            "    try:\n"
+            "        ts.reject_batch_launcher(bad, 'claude')\n"
+            "    except ValueError as exc:\n"
+            "        assert 'batch launcher' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('should have rejected ' + bad)\n"
+            "with tempfile.TemporaryDirectory() as tmp:\n"
+            "    d = Path(tmp).resolve()\n"
+            "    (d / 'claude.cmd').write_text('@echo off\\n')\n"
+            "    os.environ['PATH'] = str(d)\n"
+            "    try:\n"
+            "        ts.claude_executable()\n"
+            "    except ValueError as exc:\n"
+            "        assert 'native claude.exe' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('should have refused claude.cmd')\n"
+            "print('STANDALONE_OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", probe_script, str(frozen)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("STANDALONE_OK", result.stdout)
 
     def test_mailbox_reads_only_owned_dispatch_and_pages_long_replies(self):
         scope = self.scope()

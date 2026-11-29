@@ -1,78 +1,62 @@
 # Using this project's Orca workflow
 
-On a new machine, ask your existing coding agent to check this project's workflow
-configuration and install its missing dependencies, including Orca. The
-[agent installation procedure](https://github.com/diarsabri/orca-agent-workflow/blob/main/INSTALL.md)
-can guide that setup; preserve this application's existing configuration.
+This repository uses [Orca Agent Workflow](https://github.com/diarsabri/orca-agent-workflow) to coordinate planning, scoped implementation, isolated checks, and independent review across Claude Code and Codex in [Orca](https://github.com/stablyai/orca).
 
-[Orca](https://github.com/stablyai/orca) manages the coding-agent worktrees and
-sessions and is required for task execution. The setup agent can arrange its
-installation/startup. OS permission dialogs, first-launch choices and account
-sign-in may need the user. `orca status --json` checks its runtime after setup.
-The [official installation guide](https://www.onorca.dev/docs/install) and
-[CLI guide](https://www.onorca.dev/docs/cli/overview) cover other native install
-methods and registration. Applying project files alone does not install software;
-the separate bootstrap step handles that dependency setup.
+## Setting up a new machine
 
-After reviewing and committing adoption, open Claude Code or Codex in this
-project and describe your task normally. `AGENTS.md` selects the installed
-`start-task` skill for substantive implementation; your current session becomes
-the coordinator. Questions, read-only work and small edits stay lightweight.
-Assigned workers/reviewers keep their roles, and follow-ups continue the current
-task. You do not need an initialization message or another coordinator session.
+Ask your coding agent to check this project's workflow configuration and install missing prerequisites (including Orca). The [agent installation procedure](https://github.com/diarsabri/orca-agent-workflow/blob/main/INSTALL.md) guides that setup while preserving this repository's configuration.
 
-Use a fresh session after first adoption, or have the existing agent read the
-updated `AGENTS.md` and `start-task` skill once. Routing is agent instruction,
-not a mandatory execution hook.
+- **Orca** manages coding-agent worktrees and sessions and is required for coordinated execution (`orca status --json` checks its runtime). See Orca's [install guide](https://www.onorca.dev/docs/install) and [CLI guide](https://www.onorca.dev/docs/cli/overview) for non-Homebrew platforms or PATH registration.
+- OS permission dialogs, first-launch choices, and coding-agent sign-in still require you.
 
-For an explicit new Orca workspace, use the optional launcher from a clean,
-committed checkout:
+## Starting a task
+
+### Natural entry (default)
+
+Open a fresh Claude Code or Codex session in this repository (or ask an existing session to read `AGENTS.md` and `.agents/skills/start-task/SKILL.md` once) and describe your task normally. `AGENTS.md` routes substantive implementation to `start-task`; questions, read-only exploration, and small edits stay lightweight, assigned workers/reviewers keep their roles, and follow-ups continue the current task.
+
+*(Routing is instruction-based, not a mandatory execution hook; enforcement happens in the scoped tools and review gates.)*
+
+### Explicit new Orca worktree
+
+From a clean, committed checkout:
 
 ```sh
 python3 .agents/workflow.py start "Describe what you want to build or change"
 ```
 
-Or run `python3 .agents/workflow.py start` and answer the task question. Orca opens a fresh
-worktree with the selected coordinator and the planning instructions. Discuss the
-goal, approve the spec, and let the coordinator handle scoped implementation,
-checks and independent review. You review and merge the PR.
+Orca opens a fresh worktree with your configured coordinator and planning instructions. Discuss the goal, approve the spec, and let the coordinator handle scoped implementation, checks, and fresh review. You review and merge the PR.
 
-For the next step or a preview without starting a session:
+Useful read-only checks:
 
 ```sh
 python3 .agents/workflow.py status
+python3 .agents/workflow.py doctor
 python3 .agents/workflow.py start "Your task" --dry-run
 ```
 
-A committed Git baseline is required because new worktrees contain committed
-files only. Start preserves existing changes and explains when a commit or clean
-checkout is needed. Review files before committing; do not stage unrelated work.
+*(To continue an existing task in another client, use `project-handoff` or `session-recover` instead of `start`, which opens a new worktree.)*
 
-`.agents/workflow.json` holds the project identity, selected coordinator, actual
-check commands, exact role models and enabled profiles, the check environment
-(`gates`: the runtime's standard-library image, or a reviewed Dockerfile and build
-inputs), extra sensitive paths, and the pinned runtime version. Every command runs
-through `.agents/workflow.py`, which uses that version: through
-[uv](https://docs.astral.sh/uv/)'s `uvx`, or the copy in `.agents/runtime/` when the
-project vendors it. Commands refuse to act when their version differs from the pin.
-The coordinator
-must confirm runtime dependencies, meaningful checks and scoped model access
-before implementation workers run; installation does not qualify them.
+## Configuration & runtime
 
-Read the [workflow](WORKFLOW.md) for the mechanics. The kit's
-[architecture](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/architecture.md),
-[supported configurations](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/compatibility.md) and
-[security model](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/security.md) describe its limits for the runtime version
-pinned in `.agents/workflow.json`. An existing task should use
-handoff/recovery when switching clients; `start` requests a new task workspace.
+- **`.agents/workflow.json`** stores project metadata, check commands, coordinator choice, exact role models, enabled profiles, Docker `gates` config, custom `sensitive_patterns`, and the pinned runtime version.
+- **`.agents/workflow.py`** runs that exact pinned version via [uv](https://docs.astral.sh/uv/)'s `uvx`, or from `.agents/runtime/` when vendored. Commands refuse to run when their runtime version differs from the pin.
+- Confirm real checks, gate dependencies, and scoped model/adapter readiness before launching workers—file installation alone does not qualify them.
 
-Review runtime upgrades and preserve project-specific changes when updating the pin.
+## Reference docs
 
-## Projects from earlier versions
+- [WORKFLOW.md](WORKFLOW.md) — End-to-end execution runbook in this repo.
+- [Skills guide](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/skills.md) — What each installed skill does and when it runs.
+- [Installed files & CLI reference](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/installed-files.md) — File-by-file layout and all 13 `workflow.py` commands.
+- [Architecture](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/architecture.md), [compatibility](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/compatibility.md), and [security model](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/security.md) for the pinned runtime version.
 
-Earlier versions copied the runtime (`scripts/agents/`, `workflow.py`) and four
-configuration files into the project. `uvx orca-agent-workflow@VERSION migrate`
-previews the move to `.agents/workflow.json` and the pinned runtime, `--apply` writes
-it, and the report lists the files that can then be removed. It never deletes
-anything; files you changed are listed for a hand merge, with candidates under
-`.tmp/orca-agent-workflow/merge/`.
+## Upgrading from an earlier layout (v1)
+
+Projects on the legacy v1 layout (four config files + copied `scripts/agents/`) can preview and apply migration to `.agents/workflow.json` with:
+
+```sh
+uvx orca-agent-workflow@VERSION migrate
+uvx orca-agent-workflow@VERSION migrate --apply
+```
+
+`migrate` never deletes old files and stages any differing files under `.tmp/orca-agent-workflow/merge/` for review.

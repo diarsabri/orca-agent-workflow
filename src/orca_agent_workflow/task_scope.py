@@ -22,6 +22,11 @@ import time
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+try:
+    from orca_agent_workflow import executables as _executables
+except ImportError:  # Standalone frozen bundle executed under `python -I`
+    _executables = None
+
 SELF = Path(__file__).resolve()
 LIMIT = 2_000_000
 PAGE = 8_000
@@ -62,39 +67,113 @@ WINDOWS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
     f"{kind}{n}" for kind in ("com", "lpt") for n in "123456789"
 }
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+BATCH_SUFFIXES = (".cmd", ".bat")
+_BATCH_CANDIDATE_SUFFIXES = (
+    ".cmd",
+    ".bat",
+    ".CMD",
+    ".BAT",
+    ".cmd.",
+    ".bat.",
+    ".cmd ",
+    ".bat ",
+)
 
 
-def host_executable(name: str, root: Path | None = None, suffixes: tuple = (".exe",)) -> str:
+def reject_batch_launcher(executable: str, name: str | None = None) -> str:
+    """Refuse Windows .cmd/.bat launchers, including trailing-dot/space variants."""
+    if _executables is not None:
+        return _executables.reject_batch_launcher(executable, name, windows=WINDOWS)
+    if WINDOWS:
+        cleaned = PureWindowsPath(executable).name.rstrip(". ").casefold()
+        if cleaned.endswith(BATCH_SUFFIXES):
+            if name:
+                raise ValueError(
+                    f"{executable} is a batch launcher; install or put native {name}.exe first on PATH"
+                )
+            raise ValueError(
+                f"{executable} is a batch launcher; put a native .exe executable first on PATH"
+            )
+    return executable
+
+
+def host_executable(
+    name: str,
+    root: Path | None = None,
+    suffixes: tuple[str, ...] | None = None,
+    *,
+    reject_batch: bool = True,
+) -> str:
     """Absolute program from absolute PATH entries outside the checkout. Windows would
     otherwise search the current directory first, which is often the branch under test."""
+    if _executables is not None:
+        return _executables.host_executable(
+            name, root, suffixes, windows=WINDOWS, reject_batch=reject_batch
+        )
+    if WINDOWS and reject_batch:
+        reject_batch_launcher(name)
+    resolved_root = root.resolve() if root is not None else None
+    search_suffixes = ((".exe",) if WINDOWS else ("",)) if suffixes is None else suffixes
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        folder = Path(entry.strip('"'))
+        cleaned = entry.strip('"')
+        if not cleaned:
+            continue
+        folder = Path(cleaned)
         if not folder.is_absolute():
             continue
-        for suffix in suffixes:
+        for suffix in search_suffixes:
             candidate = folder / (name + suffix)
-            if candidate.is_file():
-                resolved = candidate.resolve()
-                if root is not None and resolved.is_relative_to(root.resolve()):
+            try:
+                if not candidate.is_file():
                     continue
-                return str(resolved)
+                if not WINDOWS and not os.access(candidate, os.X_OK):
+                    continue
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved_root is not None and resolved.is_relative_to(resolved_root):
+                continue
+            if WINDOWS and reject_batch:
+                reject_batch_launcher(str(resolved), name)
+            return str(resolved)
+        if WINDOWS and reject_batch:
+            for batch_suffix in _BATCH_CANDIDATE_SUFFIXES:
+                candidate = folder / (name + batch_suffix)
+                try:
+                    if not candidate.is_file():
+                        continue
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                if resolved_root is not None and resolved.is_relative_to(resolved_root):
+                    continue
+                reject_batch_launcher(str(resolved), name)
     raise FileNotFoundError(f"{name} was not found on PATH outside the checkout")
 
 
-def claude_executable(root: Path) -> str | None:
-    if WINDOWS:
-        return host_executable("claude", root, (".exe", ".cmd"))
-    return shutil.which("claude")
+def claude_executable(root: Path | None = None) -> str:
+    if _executables is not None:
+        return _executables.claude_executable(root, windows=WINDOWS)
+    try:
+        return host_executable("claude", root, (".exe",) if WINDOWS else ("",), reject_batch=True)
+    except FileNotFoundError:
+        if WINDOWS:
+            raise FileNotFoundError(
+                "claude.exe was not found on PATH; install native claude.exe"
+            )
+        raise FileNotFoundError("claude was not found on PATH outside the checkout")
 
 
 def git_executable(root: Path | None = None) -> str:
     """Absolute Git outside the checkout; never resolved through the checkout or cwd."""
-    if not WINDOWS:
-        return "/usr/bin/git"
+    if _executables is not None:
+        return _executables.git_executable(root, windows=WINDOWS)
     try:
         return host_executable("git", root)
     except FileNotFoundError:
-        raise FileNotFoundError("git.exe was not found on PATH; install Git for Windows")
+        if WINDOWS:
+            raise FileNotFoundError("git.exe was not found on PATH; install Git for Windows")
+        raise FileNotFoundError("git was not found on PATH outside the checkout")
 
 
 def project_folder() -> Path:
@@ -109,7 +188,7 @@ def project_root(start: Path | None = None) -> Path:
     """The Git checkout the command runs in; the runtime no longer lives inside it."""
     folder = (start or Path.cwd()).resolve()
     output = subprocess.run(
-        [git_executable(), "-C", str(folder), "rev-parse", "--show-toplevel"],
+        [git_executable(folder), "-C", str(folder), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
         check=False,
@@ -352,17 +431,27 @@ def chunk(text: str, offset: Any = 0, limit: Any = PAGE) -> dict[str, Any]:
         end = offset + max(1, (end - offset) // 2)
 
 
-def orca_executable() -> str:
+def orca_executable(root: Path | None = None) -> str:
     """The Orca CLI. On Windows only an absolute native executable: cmd.exe re-parses a
     batch launcher's arguments, so worker-supplied question or report text could run."""
-    executable = os.environ.get("ORCA_CLI") or shutil.which("orca") or "orca"
-    if WINDOWS:
-        path = PureWindowsPath(executable)
-        # Compare the whole name: older Pythons report no suffix for "orca.cmd.", and
-        # Windows drops the trailing dot and runs the batch file.
-        if not path.is_absolute() or path.name.casefold() != "orca.exe":
-            raise ValueError(f"{executable} is not a native orca.exe; put it first on PATH")
-    return executable
+    if _executables is not None:
+        return _executables.orca_executable(root, windows=WINDOWS)
+    configured = os.environ.get("ORCA_CLI")
+    if configured:
+        if WINDOWS:
+            reject_batch_launcher(configured, "orca")
+            path = PureWindowsPath(configured)
+            # Compare the whole name: older Pythons report no suffix for "orca.cmd.", and
+            # Windows drops the trailing dot and runs the batch file.
+            if not path.is_absolute() or path.name.casefold() != "orca.exe":
+                raise ValueError(f"{configured} is not a native orca.exe; put it first on PATH")
+        return configured
+    try:
+        return host_executable("orca", root, (".exe",) if WINDOWS else ("",), reject_batch=True)
+    except FileNotFoundError:
+        if WINDOWS:
+            raise FileNotFoundError("orca.exe was not found on PATH; install native orca.exe")
+        raise FileNotFoundError("orca was not found on PATH outside the checkout")
 
 
 def orca(*args: str) -> dict[str, Any]:
@@ -872,10 +961,25 @@ def enabled_profile(policy: dict[str, Any], role: str, agent: str, model: str | 
     )
 
 
+CLAUDE_MODEL_ID = re.compile(
+    r"claude-(?:[a-z]+-\d+(?:[.-]\d+)*|\d+(?:[.-]\d+)*-[a-z]+(?:-\d+)*)(?:\[\d+[km]\])?",
+    re.ASCII,
+)
+
+
+def _exact_claude_model(model: str | None) -> bool:
+    try:
+        from orca_agent_workflow import review_gate
+
+        return review_gate.exact_model("claude", model)
+    except ImportError:
+        return isinstance(model, str) and bool(CLAUDE_MODEL_ID.fullmatch(model))
+
+
 def validate_model(role: str, model: str | None, policy: dict[str, Any]) -> None:
     if (
         not model
-        or not re.fullmatch(r"claude-[a-z0-9][a-z0-9._-]*", model)
+        or not _exact_claude_model(model)
         or not enabled_profile(policy, role, "claude", model)
     ):
         raise ValueError(

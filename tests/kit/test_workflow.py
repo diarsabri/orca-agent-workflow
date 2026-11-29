@@ -1,14 +1,17 @@
 """Test init/start through user commands; no model calls or Orca server."""
 
+import importlib.util
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     import pty
@@ -554,6 +557,168 @@ else:
                 self.assertIn("codex", message)
                 self.assertIn("workflow.json", message)
         self.assertEqual(self.calls(), [])
+
+    def _load_workflow_launcher(self, script_path):
+        spec = importlib.util.spec_from_file_location("workflow_launcher_test", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_find_uvx_requires_executable_bit_on_posix_and_ignores_checkout(self):
+        self.assertEqual(self.setup_project().returncode, 0)
+        launcher = self._load_workflow_launcher(self.target / ".agents/workflow.py")
+        if os.name == "nt":
+            self.skipTest("Executable bit check is POSIX-only")
+        nonexec_dir = self.base / "nonexec-bin"
+        exec_dir = self.base / "exec-bin"
+        planted_dir = self.target / "bin"
+        for folder in (nonexec_dir, exec_dir, planted_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+        nonexec_uvx = nonexec_dir / "uvx"
+        nonexec_uvx.write_text("#!/bin/sh\n")
+        nonexec_uvx.chmod(0o644)
+        planted_uvx = planted_dir / "uvx"
+        planted_uvx.write_text("#!/bin/sh\n")
+        planted_uvx.chmod(0o755)
+        real_uvx = exec_dir / "uvx"
+        real_uvx.write_text("#!/bin/sh\n")
+        real_uvx.chmod(0o755)
+        access_cm = (
+            patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+            if not os.access(real_uvx, os.X_OK)
+            else patch.object(os, "access", wraps=os.access)
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"PATH": os.pathsep.join(["", ".", str(planted_dir), str(nonexec_dir), str(exec_dir)])},
+            ),
+            access_cm,
+        ):
+            self.assertEqual(launcher.find_uvx(), str(real_uvx.resolve()))
+        with (
+            patch.dict(
+                os.environ,
+                {"PATH": os.pathsep.join(["", ".", str(planted_dir), str(nonexec_dir)])},
+            ),
+            access_cm,
+        ):
+            self.assertIsNone(launcher.find_uvx())
+
+    def test_workflow_launcher_preserves_relative_path_args_from_subdirectory(self):
+        self.assertEqual(self.setup_project().returncode, 0)
+        (self.target / "app.txt").write_text("hello\n")
+        self.commit()
+        head = subprocess.check_output(
+            ["git", "-C", str(self.target), "rev-parse", "HEAD"], text=True
+        ).strip()
+        manifest_data = {
+            "version": 3,
+            "root": str(self.target.resolve()),
+            "head": head,
+            "role": "implementer",
+            "approval_reference": "subdir-relative-path-test",
+            "expires_at": time.time() + 1800,
+            "read": ["app.txt"],
+            "write": [],
+            "sensitive": [],
+            "commands": {},
+            "runtime_read": [],
+            "infrastructure": [],
+            "policy_base": head,
+            "sensitive_extra": [],
+        }
+        sub = self.target / "nested" / "sub"
+        sub.mkdir(parents=True)
+        (sub / "local-manifest.json").write_text(json.dumps(manifest_data))
+        for flag_args in (
+            ("scope", "validate", "--manifest", "local-manifest.json"),
+            ("scope", "validate", "--manifest=./local-manifest.json"),
+        ):
+            with self.subTest(args=flag_args):
+                result = subprocess.run(
+                    [sys.executable, str(self.target / ".agents/workflow.py"), *flag_args],
+                    cwd=sub,
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["valid"])
+        # Also works when invoked from outside ROOT with a caller-relative manifest path.
+        (self.base / "outside-manifest.json").write_text(json.dumps(manifest_data))
+        outside_result = subprocess.run(
+            [
+                sys.executable,
+                str(self.target / ".agents/workflow.py"),
+                "scope",
+                "validate",
+                "--manifest",
+                "./outside-manifest.json",
+            ],
+            cwd=self.base,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(outside_result.returncode, 0, outside_result.stderr)
+        self.assertTrue(json.loads(outside_result.stdout)["valid"])
+        # Checkout-relative flags like `plan --spec` stay untouched.
+        launcher = self._load_workflow_launcher(self.target / ".agents/workflow.py")
+        self.assertEqual(
+            launcher.resolve_path_args(["plan", "--spec", "specs/demo.md", "--role", "implementer"], sub),
+            ["plan", "--spec", "specs/demo.md", "--role", "implementer"],
+        )
+
+    def test_start_resolved_and_install_reject_batch_and_avoid_cwd_shadowing(self):
+        sys.path.insert(0, RUNTIME)
+        from orca_agent_workflow import executables, install, start
+
+        batch_dir = self.base / "win-batch"
+        batch_dir.mkdir()
+        (batch_dir / "orca.cmd").write_text("@echo off\r\n")
+        decoy_cwd = self.base / "decoy-cwd"
+        decoy_cwd.mkdir()
+        (decoy_cwd / "orca.exe").write_bytes(b"decoy")
+        native_dir = self.base / "win-native"
+        native_dir.mkdir()
+        (native_dir / "orca.exe").write_bytes(b"native")
+        old_cwd = Path.cwd()
+        os.chdir(decoy_cwd)
+        self.addCleanup(os.chdir, old_cwd)
+        with (
+            patch.object(executables, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join([str(batch_dir), str(native_dir)])}),
+        ):
+            with self.assertRaisesRegex(ValueError, "batch launcher"):
+                start.resolved(["orca", "status"], self.target)
+        for bad in (r"C:\Orca\orca.cmd.", r"C:\Orca\orca.bat "):
+            with patch.object(executables, "WINDOWS", True):
+                with self.assertRaisesRegex(ValueError, "batch launcher"):
+                    start.resolved([bad, "status"], self.target)
+        # CWD decoy is ignored when PATH only lists relative/empty entries ahead of native_dir.
+        with (
+            patch.object(executables, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(native_dir)])}),
+        ):
+            self.assertEqual(
+                start.resolved(["orca", "status"], self.target),
+                [str(native_dir / "orca.exe"), "status"],
+            )
+        # install.origin_repository uses executables.git_executable rather than bare "git".
+        self.target.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(self.target)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(self.target), "remote", "add", "origin", "https://github.com/example/demo.git"],
+            check=True,
+        )
+        with patch.object(
+            executables, "git_executable", wraps=executables.git_executable
+        ) as git_lookup:
+            self.assertEqual(install.origin_repository(self.target), "example/demo")
+            git_lookup.assert_called_once_with(self.target)
 
 
 if __name__ == "__main__":

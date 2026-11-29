@@ -6,12 +6,11 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from orca_agent_workflow import __version__, adoption, native, review_gate, task_scope
+from orca_agent_workflow import __version__, adoption, executables, native, review_gate, task_scope
 
 PACKAGE = Path(__file__).resolve().parent
 TEMPLATE = PACKAGE / "template"
@@ -82,11 +81,26 @@ def detect(root: Path) -> tuple[str, list[str]]:
     return "other", []
 
 
+def _has_executable(name: str, target: Path) -> bool:
+    try:
+        if name == "claude":
+            executables.claude_executable(target)
+        else:
+            executables.host_executable(name, target)
+        return True
+    except (FileNotFoundError, ValueError):
+        return False
+
+
 def origin_repository(target: Path) -> str | None:
-    if not (target / ".git").exists() or not shutil.which("git"):
+    if not (target / ".git").exists():
+        return None
+    try:
+        git = executables.git_executable(target)
+    except (FileNotFoundError, ValueError):
         return None
     remote = subprocess.run(
-        ["git", "-C", str(target), "config", "--get", "remote.origin.url"],
+        [git, "-C", str(target), "config", "--get", "remote.origin.url"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -113,7 +127,11 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
     if any(not isinstance(c, str) or not c.strip() for c in checks):
         raise ValueError("Verification commands must be non-empty")
     agent = args.coordinator or (
-        "claude" if shutil.which("claude") else "codex" if shutil.which("codex") else "claude"
+        "claude"
+        if _has_executable("claude", target)
+        else "codex"
+        if _has_executable("codex", target)
+        else "claude"
     )
     model = next(
         p["model"]
