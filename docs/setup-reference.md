@@ -173,7 +173,8 @@ is off by default, and it never replaces the Claude or Codex coordinator.
 
    The generated `.agents/workflow.json` then has an enabled planner profile with
    agent `antigravity` and that exact model. An existing project adds the same
-   profile to `roles.planner` through a reviewed configuration change. A proposed
+   profile to `roles.planner` through a reviewed configuration change. The
+   installer reports when the existing configuration needs that edit. A proposed
    or disabled profile is not authority for review; the base policy must enable it.
 4. **Keep a Claude or Codex coordinator.** `--coordinator antigravity` and an
    Antigravity `project.coordinator` are rejected. If `project.coordinator` is
@@ -188,7 +189,8 @@ is off by default, and it never replaces the Claude or Codex coordinator.
 
    Confirm the effective model, plan mode, and tool permissions. Ask Neon to read
    `AGENTS.md` and the shared project instructions, then return a draft with
-   proposed file scope, checks and unresolved decisions. Use baseline quota only.
+   proposed file scope, checks and unresolved decisions. The session override
+   uses baseline quota only. [Google CLI settings](https://antigravity.google/docs/cli/reference#configuration-keys-settingsjson)
 6. **Hand off.** Give the draft to the existing Claude or Codex coordinator. From
    that point the coordinator is responsible for execution: user approval of the
    spec, the commit, the scoped Claude implementer, trusted checks and a fresh

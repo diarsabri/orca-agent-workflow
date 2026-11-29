@@ -345,6 +345,21 @@ class InitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # init never rewrites an existing config; adding the profile is a reviewed change.
         self.assertEqual((self.target / ".agents/workflow.json").read_bytes(), before)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["antigravity_planner"]["enabled"])
+        self.assertIn("roles.planner", report["antigravity_planner"]["next"])
+
+    def test_existing_configuration_rejects_an_invalid_planner_before_apply(self):
+        self.assertEqual(self.init("--apply").returncode, 0)
+        config = self.target / ".agents/workflow.json"
+        original = config.read_bytes()
+        managed = self.target / "CLAUDE.md"
+        managed.unlink()
+        result = self.init("--antigravity-planner", "gemini-4-neon", "--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exact Antigravity", result.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse(managed.exists())
 
     def test_antigravity_is_not_a_coordinator_choice_and_has_no_other_roles(self):
         result = self.init("--coordinator", "antigravity", "--antigravity-planner", NEON_IDS[2],
