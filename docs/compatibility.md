@@ -7,6 +7,7 @@ must repeat relevant qualification rather than inherit the pilot's receipts.
 | Surface | Current support | Required before real work |
 | --- | --- | --- |
 | Planner/coordinator | Claude or Codex using shared files and Orca CLI | Configure an available exact model; preserve project authorization |
+| Antigravity planner (Gemini 4 Neon) | Experimental, opt-in, planner role only; manual plan-mode handoff | Sign in to the official `agy` CLI, pick an ID listed by `agy models`, enable the profile by reviewed config change, pass a live pilot |
 | Claude implementer/reviewer | Experimental file-only adapter | Verify CLI flags, prepare and probe the exact bundle, retain lifecycle receipts |
 | Codex reviewer | Opt-in, initially disabled | Run local qualification, inspect all results/absent targets, then deliberately enable the profile |
 | Codex implementer | Disabled | A separately verified native-capability restriction; do not enable by editing a flag alone |
@@ -37,6 +38,39 @@ or model is claimed equivalent to another, and the examples may need account-
 specific model IDs.
 
 See [security](security.md) and [validation](validation.md) for the precise limits.
+
+## Antigravity planner (experimental)
+
+Gemini 4 Neon can be an opt-in planner through Google's official Antigravity CLI
+(`agy`). Support is **experimental until a live pilot passes** on a disposable
+project with the intended account. Nothing here claims the pilot has passed.
+
+- **Role.** Planner only. Antigravity gets no scoped implementer or reviewer
+  eligibility, and it is not a task coordinator: `start` rejects an explicit
+  Antigravity coordinator selection. A project that omits its coordinator
+  selection uses the first eligible Claude or Codex coordinator, even when Neon
+  is listed first. A project with only a Neon planner is told to add an eligible
+  coordinator.
+- **Model IDs.** Only the explicit effort IDs `gemini-4-neon-low`,
+  `gemini-4-neon-medium`, `gemini-4-neon-high` and `gemini-4-neon-xhigh` are
+  accepted, and only in the planner role. Aliases and unrelated model IDs are
+  rejected. The ID must also be one the signed-in CLI actually lists (`agy models`);
+  the kit cannot check your account's entitlement.
+- **Review authority.** Revision-bound review can credit the actual Antigravity
+  planner only when that exact profile is enabled in the trusted base policy. A
+  proposed or disabled profile in the branch under review cannot vouch for itself.
+- **Model evidence.** The model the session reports is client-reported evidence,
+  recorded by the coordinator from the launch. It is not a provider attestation.
+  Recheck the effective model and plan mode after launch.
+- **Permissions.** Orca can prefill an agent's permission bypass for new launches,
+  and Antigravity's bypass auto-approves tool requests. Inspect the effective
+  launch arguments and permissions before trusting a pilot. A plan prompt alone
+  does not restrict file access.
+- **Quota.** Use baseline quota only. Check the account, model list and the AI
+  Credit Overages setting before relying on the subscription; an API key bills
+  separately and is out of scope.
+
+Setup and the manual handoff are in the [setup reference](setup-reference.md).
 
 ## Setup skill distribution
 

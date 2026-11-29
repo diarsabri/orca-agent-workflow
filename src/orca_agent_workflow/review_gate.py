@@ -27,7 +27,13 @@ MODEL_ID = {
 FALLBACK_REASONS = {"quota_exhausted", "launch_failed", "unqualified", "model_unavailable"}
 
 
-def exact_model(agent: Any, model: Any) -> bool:
+def exact_model(agent: Any, model: Any, *, role: str | None = None) -> bool:
+    if agent == "antigravity":
+        return (
+            role == "planner"
+            and isinstance(model, str)
+            and re.fullmatch(r"gemini-4-neon-(?:low|medium|high|xhigh)", model) is not None
+        )
     pattern = MODEL_ID.get(agent) if isinstance(agent, str) else None
     return bool(pattern and isinstance(model, str) and pattern.fullmatch(model))
 
@@ -47,7 +53,7 @@ def enabled_profiles(policy: dict[str, Any], role: str) -> list[dict[str, Any]]:
         for p in profiles
         if isinstance(p, dict)
         and p.get("enabled") is True
-        and exact_model(p.get("agent"), p.get("model"))
+        and exact_model(p.get("agent"), p.get("model"), role=role)
     ]
 
 

@@ -122,6 +122,10 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
     )
     if not review_gate.exact_model(agent, model):
         raise ValueError("The default coordinator profile needs an exact model ID")
+    if args.antigravity_planner is not None:
+        config["roles"]["planner"].append({
+            "agent": "antigravity", "model": args.antigravity_planner, "enabled": True,
+        })
     config["runtime"]["version"] = __version__
     config["project"] = {
         "name": name,
@@ -264,6 +268,10 @@ def main() -> int:
     parser.add_argument("--stack", choices=("python", "node", "other"))
     parser.add_argument("--check", action="append", help="Verification command; repeatable")
     parser.add_argument("--coordinator", choices=("claude", "codex"))
+    parser.add_argument(
+        "--antigravity-planner", metavar="MODEL",
+        help="Enable an exact Gemini 4 Neon model for planning through Antigravity",
+    )
     parser.add_argument("--opencode", action="store_true", help="Also install OpenCode commands")
     parser.add_argument(
         "--pre-push-hook", action="store_true", help="Also install the protected-branch hook"
@@ -280,16 +288,23 @@ def main() -> int:
         target = args.target.expanduser().resolve()
         if target.exists() and not target.is_dir():
             raise ValueError("Target must be a directory")
+        antigravity_model = args.antigravity_planner
+        if antigravity_model is not None and not review_gate.exact_model(
+            "antigravity", antigravity_model, role="planner"
+        ):
+            raise ValueError("Choose an exact Antigravity Gemini 4 Neon model ID from agy models.")
         operations = plan(target, args)
         if args.apply:
             apply(target, operations)
         merges = [op["path"] for op in operations if op["action"] == "merge"]
-        config = next(op["data"] for op in operations if op["path"] == task_scope.CONFIG)
+        config = task_scope.load_config(
+            next(op["data"] for op in operations if op["path"] == task_scope.CONFIG)
+        )
         report = {
             "target": str(target),
             "version": __version__,
             "applied": args.apply,
-            "project": task_scope.load_config(config)["project"],
+            "project": config["project"],
             "current_revisions": adoption.revisions(target),
             "files": [{"path": op["path"], "action": op["action"]} for op in operations],
             "requires_merge": merges,
@@ -301,6 +316,18 @@ def main() -> int:
                 else "Nothing written. Re-run with --apply to install."
             ),
         }
+        if antigravity_model is not None:
+            planners = review_gate.enabled_profiles(task_scope.roles_policy(config), "planner")
+            enabled = any(
+                profile["agent"] == "antigravity" and profile["model"] == antigravity_model
+                for profile in planners
+            )
+            report["antigravity_planner"] = {"model": antigravity_model, "enabled": enabled}
+            if not enabled:
+                report["antigravity_planner"]["next"] = (
+                    "Existing configuration kept. Add the requested profile to roles.planner "
+                    "in .agents/workflow.json through a reviewed configuration change."
+                )
         if suggestions := native.preview(target):
             report["native_verification"] = suggestions
         if args.apply and os.name == "nt":

@@ -149,6 +149,57 @@ operation ID, follow its instructions to retry that specific launch.
 To continue an existing task in another client, use handoff/recovery rather than
 `start`, which requests a new task workspace.
 
+## Optional Gemini 4 Neon planner (experimental)
+
+A project can explicitly choose Gemini 4 Neon as its planner through Google's
+official Antigravity CLI. Support is experimental until a live pilot passes, it
+is off by default, and it never replaces the Claude or Codex coordinator.
+
+1. **Install and sign in.** Install Google's Antigravity CLI (executable `agy`)
+   and sign in with the account that holds the subscription. Follow
+   [Google's setup guide](https://antigravity.google/docs/getting-started?tab=cli). The kit
+   does not install it or change account settings.
+2. **Discover the exact model ID.** Run `agy models` and use an ID that your
+   signed-in CLI actually lists. The kit accepts only `gemini-4-neon-low`,
+   `gemini-4-neon-medium`, `gemini-4-neon-high` and `gemini-4-neon-xhigh`, and
+   only in the planner role. Aliases and unrelated model IDs are rejected.
+3. **Opt in.** For a new project, pass the flag to `init`; it validates the ID
+   before writing any file:
+
+   ```sh
+   orca-agent-workflow init --target ../my-project --coordinator claude \
+     --antigravity-planner gemini-4-neon-high
+   ```
+
+   The generated `.agents/workflow.json` then has an enabled planner profile with
+   agent `antigravity` and that exact model. An existing project adds the same
+   profile to `roles.planner` through a reviewed configuration change. The
+   installer reports when the existing configuration needs that edit. A proposed
+   or disabled profile is not authority for review; the base policy must enable it.
+4. **Keep a Claude or Codex coordinator.** `--coordinator antigravity` and an
+   Antigravity `project.coordinator` are rejected. If `project.coordinator` is
+   omitted, the launcher uses the first eligible Claude or Codex planner profile
+   even when Neon is listed first. With only a Neon planner it reports that you
+   need to add an eligible coordinator.
+5. **Plan manually.** Open a terminal in the task's Orca workspace. For example:
+
+   ```sh
+   agy --mode=plan --model gemini-4-neon-high --settings '{"useG1Credits":false}'
+   ```
+
+   Confirm the effective model, plan mode, and tool permissions. Ask Neon to read
+   `AGENTS.md` and the shared project instructions, then return a draft with
+   proposed file scope, checks and unresolved decisions. The session override
+   uses baseline quota only. [Google CLI settings](https://antigravity.google/docs/cli/reference#configuration-keys-settingsjson)
+6. **Hand off.** Give the draft to the existing Claude or Codex coordinator. From
+   that point the coordinator is responsible for execution: user approval of the
+   spec, the commit, the scoped Claude implementer, trusted checks and a fresh
+   independent review. Antigravity is never the implementer or reviewer.
+
+Review can credit Neon as the planner only when the exact profile is enabled in
+the trusted base policy. The model a session reports is client-reported evidence,
+not a provider attestation. See the [compatibility notes](compatibility.md).
+
 ## Verify an Apple app on the coordinator host
 
 Installer preview lists any top-level Xcode project or workspace, its shared

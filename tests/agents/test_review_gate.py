@@ -198,6 +198,33 @@ class ReviewGateTests(unittest.TestCase):
                     self.errors(),
                 )
 
+    def test_neon_planner_requires_an_exact_profile_in_the_trusted_policy(self):
+        planner = {"agent": "antigravity", "model": "gemini-4-neon-high"}
+        self.record["planner"] = planner
+        expected = "planner is not an enabled exact policy profile"
+        self.assertIn(expected, self.errors())
+
+        profile = {**planner, "enabled": True}
+        self.policy["roles"]["planner"].append(profile)
+        self.assertEqual(self.errors(), [])
+        profile["enabled"] = False
+        self.assertIn(expected, self.errors())
+        profile["enabled"] = True
+        for alias in ("neon", "gemini-4-neon", "gemini-4-neon-latest"):
+            with self.subTest(alias=alias):
+                self.record["planner"] = {**planner, "model": alias}
+                profile["model"] = alias
+                self.assertIn(expected, self.errors())
+
+    def test_neon_profile_is_excluded_from_worker_and_reviewer_roles(self):
+        profile = {"agent": "antigravity", "model": "gemini-4-neon-xhigh", "enabled": True}
+        for role in ("implementer", "reviewer"):
+            with self.subTest(role=role):
+                self.policy["roles"][role] = [profile]
+                self.assertEqual(gate.enabled_profiles(self.policy, role), [])
+        self.policy["roles"]["planner"] = [profile]
+        self.assertEqual(gate.enabled_profiles(self.policy, "planner"), [profile])
+
     def test_disabled_planner_profile_is_rejected(self):
         self.policy["roles"]["planner"][1]["enabled"] = False
         self.record["planner"] = {"agent": "codex", "model": "gpt-6.1-sol"}

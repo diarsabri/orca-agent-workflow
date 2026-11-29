@@ -27,8 +27,15 @@ def check(root: Path) -> list[str]:
                 problems.append(f"Missing role: {role}")
                 continue
             for profile in profiles:
+                if (
+                    profile.get("enabled") is True
+                    and profile.get("agent") == "antigravity"
+                    and role != "planner"
+                ):
+                    problems.append(f"Antigravity supports planning only and cannot be an enabled {role}")
+                    continue
                 if profile.get("enabled") is True and not review_gate.exact_model(
-                    profile.get("agent"), profile.get("model")
+                    profile.get("agent"), profile.get("model"), role=role
                 ):
                     problems.append(f"Enabled {role} requires an exact model ID")
                 if (
