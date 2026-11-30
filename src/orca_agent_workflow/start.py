@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from orca_agent_workflow import adoption, check_sync, review_gate, task_scope
+from orca_agent_workflow import adoption, check_sync, executables, review_gate, task_scope
 
 LAUNCHER = "python3 .agents/workflow.py"
 
@@ -27,7 +25,10 @@ def ask(label: str, default: str = "", choices: tuple = ()) -> str:
 
 def git(root: Path, *arguments: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=15
+        [executables.git_executable(root), "-C", str(root), *arguments],
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
 
 
@@ -70,14 +71,31 @@ def configuration(root: Path) -> tuple[dict, dict]:
     return project, {"agent": coordinator["agent"], "model": coordinator["model"]}
 
 
+def _resolve_tool(tool: str, root: Path | None) -> str:
+    if tool == "git":
+        return executables.git_executable(root)
+    if tool == "orca":
+        return executables.orca_executable(root)
+    if tool == "claude":
+        return executables.claude_executable(root)
+    return executables.host_executable(tool, root)
+
+
 def readiness(root: Path, coordinator: dict) -> tuple[str | None, Path, list[str]]:
     problems = []
+    has_git = False
     for tool in ("git", "orca", coordinator["agent"]):
-        if not shutil.which(tool):
+        try:
+            _resolve_tool(tool, root)
+            if tool == "git":
+                has_git = True
+        except FileNotFoundError:
             problems.append(f"Install {tool} and make it available on PATH.")
+        except ValueError as exc:
+            problems.append(str(exc))
     head = None
     repo_path = root
-    if shutil.which("git"):
+    if has_git:
         top = git(root, "rev-parse", "--show-toplevel")
         if top.returncode or Path(top.stdout.strip()).resolve() != root:
             problems.append(
@@ -136,6 +154,14 @@ def status() -> int:
         "Runtime/dependencies and scoped model access must be checked by the coordinator before worker dispatch."
     )
     return int(bool(problems))
+
+
+def _parse_json_object(raw: str) -> dict | None:
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def start(args: argparse.Namespace) -> int:
@@ -214,27 +240,31 @@ def start(args: argparse.Namespace) -> int:
         raise ValueError("\n".join(problems))
     # Register only on the documented not-found response; never treat transport failure as absence.
     result = subprocess.run(
-        resolved(["orca", "repo", "show", "--repo", f"path:{repo_path}", "--json"]),
+        resolved(["orca", "repo", "show", "--repo", f"path:{repo_path}", "--json"], root),
         capture_output=True,
         text=True,
         timeout=30,
     )
-    reply = json.loads(result.stdout)
-    if result.returncode or reply.get("ok") is False:
-        if reply.get("error", {}).get("code") != "repo_not_found":
+    reply = _parse_json_object(result.stdout)
+    if result.returncode or reply is None or reply.get("ok") is False:
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if not isinstance(error, dict) or error.get("code") != "repo_not_found":
+            details = (result.stdout + result.stderr).strip()
             raise ValueError(
-                "Orca could not inspect this project. " + result.stdout + result.stderr
+                "Orca could not inspect this project." + (f" {details}" if details else "")
             )
         result = subprocess.run(
-            resolved(["orca", "repo", "add", "--path", str(repo_path), "--json"]),
+            resolved(["orca", "repo", "add", "--path", str(repo_path), "--json"], root),
             capture_output=True,
             text=True,
             timeout=30,
         )
-        if result.returncode or json.loads(result.stdout).get("ok") is False:
-            raise ValueError("Orca registration failed. " + result.stdout + result.stderr)
+        added = _parse_json_object(result.stdout)
+        if result.returncode or added is None or added.get("ok") is False:
+            details = (result.stdout + result.stderr).strip()
+            raise ValueError("Orca registration failed." + (f" {details}" if details else ""))
     print("Opening a fresh planning worktree. Repository setup hooks are skipped.", flush=True)
-    result = subprocess.run(resolved(command), capture_output=True, text=True, timeout=60)
+    result = subprocess.run(resolved(command, root), capture_output=True, text=True, timeout=60)
     try:
         reply = json.loads(result.stdout)
         created = reply.get("result", {})
@@ -268,14 +298,13 @@ def start(args: argparse.Namespace) -> int:
     return 0
 
 
-def resolved(command: list[str]) -> list[str]:
-    """Launch the CLI that `shutil.which` found; Windows only appends .exe itself."""
-    executable = shutil.which(command[0]) or command[0]
-    if os.name == "nt" and Path(executable).suffix.lower() in (".cmd", ".bat"):
-        # cmd.exe re-parses batch arguments, so task text could run as commands.
-        raise ValueError(
-            f"{executable} is a batch launcher; put Orca's native orca.exe first on PATH"
-        )
+def resolved(command: list[str], root: Path | None = None) -> list[str]:
+    """Resolve the CLI safely outside the checkout and refuse Windows batch launchers."""
+    name = command[0]
+    if Path(name).is_absolute() or "/" in name or "\\" in name:
+        executable = executables.reject_batch_launcher(name)
+    else:
+        executable = _resolve_tool(name, root)
     return [executable, *command[1:]]
 
 
@@ -297,7 +326,8 @@ def main() -> int:
             raise ValueError("Python 3.11 or newer is required.")
         return start(args) if args.command == "start" else status()
     except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
-        parser.exit(1, f"orca-agent-workflow: {exc}\n")
+        message = str(exc) or exc.__class__.__name__
+        parser.exit(1, f"orca-agent-workflow: {message}\n")
     except subprocess.TimeoutExpired:
         parser.exit(
             1,

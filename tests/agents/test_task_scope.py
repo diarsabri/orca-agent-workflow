@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ sys.path.insert(
     os.environ.get("ORCA_AGENT_WORKFLOW_RUNTIME")
     or str(Path(__file__).resolve().parents[2] / "src"),
 )
-from orca_agent_workflow import __version__
+from orca_agent_workflow import __version__, executables
 from orca_agent_workflow import task_scope as module
 
 # The checkout these tests run in: the kit, or a project whose runtime they test.
@@ -488,6 +489,7 @@ class TaskScopeTests(unittest.TestCase):
                 r"C:\Orca\orca.cmd",
                 r"C:\Orca\orca.BAT",
                 r"C:\Orca\orca.cmd.",
+                r"C:\Orca\orca.bat ",
                 "orca.exe",
             ):
                 environment = {"ORCA_CLI": launcher}
@@ -501,17 +503,183 @@ class TaskScopeTests(unittest.TestCase):
     def test_host_programs_never_resolve_inside_the_checkout_or_relative_path(self):
         planted = self.root / "bin"
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        for folder in (planted, outside):
+        decoy_cwd = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for folder in (planted, outside, decoy_cwd):
             folder.mkdir(exist_ok=True)
             (folder / "docker.exe").write_bytes(b"")
-        search = os.pathsep.join(["bin", str(planted), str(outside)])
-        with patch.dict(os.environ, {"PATH": search}):
+        search = os.pathsep.join(["", ".", "bin", str(planted), str(outside)])
+        old_cwd = Path.cwd()
+        os.chdir(decoy_cwd)
+        self.addCleanup(os.chdir, old_cwd)
+        with patch.object(module, "WINDOWS", True), patch.dict(os.environ, {"PATH": search}):
             self.assertEqual(
                 module.host_executable("docker", self.root), str(outside / "docker.exe")
             )
-        with patch.dict(os.environ, {"PATH": os.pathsep.join(["bin", str(planted)])}):
+            self.assertEqual(
+                executables.host_executable("docker", self.root, windows=True),
+                str(outside / "docker.exe"),
+            )
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "bin", str(planted)])}),
+        ):
             with self.assertRaises(FileNotFoundError):
                 module.host_executable("docker", self.root)
+
+        # POSIX: require executable bit and ignore CWD / relative / checkout paths.
+        nonexec = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (nonexec / "docker").write_text("#!/bin/sh\n")
+        (nonexec / "docker").chmod(0o644)
+        (planted / "docker").write_text("#!/bin/sh\n")
+        (planted / "docker").chmod(0o755)
+        (decoy_cwd / "docker").write_text("#!/bin/sh\n")
+        (decoy_cwd / "docker").chmod(0o755)
+        real = outside / "docker"
+        real.write_text("#!/bin/sh\n")
+        real.chmod(0o755)
+        posix_search = os.pathsep.join(["", ".", str(planted), str(nonexec), str(outside)])
+        nonexec_file = (nonexec / "docker").resolve()
+        access_cm = (
+            patch.object(os, "access", side_effect=lambda p, m: Path(p).resolve() != nonexec_file)
+            if os.name == "nt"
+            else (
+                patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+                if not os.access(real, os.X_OK)
+                else patch.object(os, "access", wraps=os.access)
+            )
+        )
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": posix_search}),
+            access_cm,
+        ):
+            self.assertEqual(module.host_executable("docker", self.root), str(real))
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(nonexec)])}),
+            access_cm,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                module.host_executable("docker", self.root)
+
+    def test_windows_claude_executable_refuses_batch_shims_and_recommends_native_exe(self):
+        native_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (native_dir / "claude.exe").write_bytes(b"native")
+        for shim_name in ("claude.cmd", "claude.bat", "claude.CMD", "claude.cmd.", "claude.bat "):
+            batch_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            try:
+                (batch_dir / shim_name).write_text("@echo off\r\n")
+            except OSError:
+                continue  # Windows NTFS disallows creating literal trailing-dot/space filenames
+            search = os.pathsep.join([str(batch_dir), str(native_dir)])
+            with (
+                self.subTest(shim=shim_name),
+                patch.object(module, "WINDOWS", True),
+                patch.dict(os.environ, {"PATH": search}),
+            ):
+                with self.assertRaisesRegex(ValueError, r"batch launcher.*native claude\.exe"):
+                    module.claude_executable(self.root)
+                with self.assertRaisesRegex(ValueError, r"batch launcher.*native claude\.exe"):
+                    executables.claude_executable(self.root, windows=True)
+        # Trailing-dot/space variants are also rejected directly via reject_batch_launcher.
+        for candidate in (
+            r"C:\Tools\claude.cmd",
+            r"C:\Tools\claude.bat",
+            r"C:\Tools\claude.cmd.",
+            r"C:\Tools\claude.bat ",
+            r"C:\Tools\orca.CMD. ",
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(ValueError, "batch launcher"):
+                    executables.reject_batch_launcher(candidate, "claude", windows=True)
+        # Native claude.exe outside the checkout succeeds even if a decoy sits in checkout/CWD.
+        planted = self.root / "bin"
+        planted.mkdir(exist_ok=True)
+        (planted / "claude.exe").write_bytes(b"planted")
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(native_dir)])}),
+        ):
+            self.assertEqual(module.claude_executable(self.root), str(native_dir / "claude.exe"))
+
+    def test_posix_git_executable_resolves_via_safe_path_not_hardcoded_usr_bin(self):
+        planted = self.root / "bin"
+        planted.mkdir(exist_ok=True)
+        nonexec_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        custom_bin = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for path, mode in (
+            (planted / "git", 0o755),
+            (nonexec_dir / "git", 0o644),
+            (custom_bin / "git", 0o755),
+        ):
+            path.write_text("#!/bin/sh\n")
+            path.chmod(mode)
+        real = custom_bin / "git"
+        nonexec_git = (nonexec_dir / "git").resolve()
+        access_cm = (
+            patch.object(os, "access", side_effect=lambda p, m: Path(p).resolve() != nonexec_git)
+            if os.name == "nt"
+            else (
+                patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+                if not os.access(real, os.X_OK)
+                else patch.object(os, "access", wraps=os.access)
+            )
+        )
+        # PATH has no /usr/bin at all (simulating NixOS / Homebrew-only git).
+        search = os.pathsep.join(["", ".", str(planted), str(nonexec_dir), str(custom_bin)])
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": search}),
+            access_cm,
+        ):
+            self.assertEqual(module.git_executable(self.root), str(real))
+            self.assertEqual(executables.git_executable(self.root, windows=False), str(real))
+        with (
+            patch.object(module, "WINDOWS", False),
+            patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(planted), str(nonexec_dir)])}),
+            access_cm,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                module.git_executable(self.root)
+
+    def test_standalone_frozen_task_scope_runs_without_package_under_python_I(self):
+        _, bundle, _ = self.prepared()
+        frozen = bundle / "task_scope.py"
+        probe_script = (
+            "import importlib.util, os, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('frozen_ts', sys.argv[1])\n"
+            "ts = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(ts)\n"
+            "assert ts._executables is None, 'expected standalone fallback under -I'\n"
+            "ts.WINDOWS = True\n"
+            "for bad in (r'C:\\Tools\\claude.cmd.', r'C:\\Tools\\orca.bat '):\n"
+            "    try:\n"
+            "        ts.reject_batch_launcher(bad, 'claude')\n"
+            "    except ValueError as exc:\n"
+            "        assert 'batch launcher' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('should have rejected ' + bad)\n"
+            "with tempfile.TemporaryDirectory() as tmp:\n"
+            "    d = Path(tmp).resolve()\n"
+            "    (d / 'claude.cmd').write_text('@echo off\\n')\n"
+            "    os.environ['PATH'] = str(d)\n"
+            "    try:\n"
+            "        ts.claude_executable()\n"
+            "    except ValueError as exc:\n"
+            "        assert 'native claude.exe' in str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError('should have refused claude.cmd')\n"
+            "print('STANDALONE_OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", probe_script, str(frozen)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("STANDALONE_OK", result.stdout)
 
     def test_mailbox_reads_only_owned_dispatch_and_pages_long_replies(self):
         scope = self.scope()
@@ -727,10 +895,28 @@ class TaskScopeTests(unittest.TestCase):
                 "denied_read_only_write",
                 "denied_traversal",
                 "denied_execution",
+                "stdio_initialize",
+                "stdio_tools_list",
+                "stdio_approved_read",
+                "stdio_denied_read",
+                "stdio_approved_write",
+                "stdio_revoked_rejected",
+                "stdio_clean_shutdown",
             ],
         )
         self.assertEqual((self.root / "write.txt").read_text(), "before")
         self.assertEqual(list((self.root / ".tmp").iterdir()), [])
+
+    def test_probe_fails_if_frozen_stdio_broker_cannot_start_under_python_I(self):
+        client = self.base / "claude"
+        client.write_text("synthetic executable")
+        bundle = self.base / "broken-bundle"
+        with patch.object(module, "claude_executable", return_value=str(client)):
+            module.prepare(self.scope(), bundle, "claude-sonnet-5-5")
+        (bundle / "task_scope.py").write_text('raise RuntimeError("broken standalone")\n')
+        scope = module.Scope(bundle / "manifest.json", bundle)
+        with self.assertRaisesRegex(ValueError, "stdio probe failed"):
+            module.probe(scope, bundle)
 
     def test_missing_argv_hash_changed_bundle_and_same_version_binary_are_blocked(self):
         scope, bundle, client = self.prepared()
@@ -798,24 +984,281 @@ class TaskScopeTests(unittest.TestCase):
             return child
 
         job = object()
-        with (
-            patch.object(module.subprocess, "Popen", side_effect=started) as popen,
-            patch.object(module, "kill_on_close_job", return_value=job) as attach,
-            patch.object(module, "close_job") as close,
-        ):
-            self.assertEqual(module.supervise(bundle, scope, ["/synthetic/client"]), -15)
-        child.terminate.assert_called_once()
-        child.kill.assert_not_called()
         if module.WINDOWS:
+            with (
+                patch.object(module.subprocess, "Popen", side_effect=started) as popen,
+                patch.object(module, "kill_on_close_job", return_value=job) as attach,
+                patch.object(module, "close_job") as close,
+            ):
+                self.assertEqual(module.supervise(bundle, scope, ["/synthetic/client"]), -15)
+            child.terminate.assert_called_once()
+            child.kill.assert_not_called()
             attach.assert_called_once_with(child)
             close.assert_called_once_with(job)
         else:
+            killpg_calls = []
+
+            def fake_killpg(pgid, sig):
+                killpg_calls.append((pgid, sig))
+                if sig == 0:
+                    raise ProcessLookupError
+
+            with (
+                patch.object(module.subprocess, "Popen", side_effect=started) as popen,
+                patch.object(module, "kill_on_close_job", return_value=job) as attach,
+                patch.object(module.os, "getpgid", return_value=123456),
+                patch.object(module.os, "killpg", side_effect=fake_killpg),
+            ):
+                self.assertEqual(module.supervise(bundle, scope, ["/synthetic/client"]), -15)
             attach.assert_not_called()
+            self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+            self.assertIn((123456, signal.SIGTERM), killpg_calls)
+            self.assertNotIn((123456, signal.SIGKILL), killpg_calls)
         self.assertNotIn("shell", popen.call_args.kwargs)
         status = module.controller_status(bundle)
         self.assertEqual(
             (status["state"], status["pid"], status["reason"]), ("exited", 123456, "grant_ended")
         )
+
+    def test_scope_live_treats_missing_manifest_as_scope_ended(self):
+        scope = self.scope()
+        self.manifest.unlink()
+        with self.assertRaisesRegex(module.ScopeEnded, "Task manifest removed"):
+            scope.live()
+
+    def test_supervisor_revokes_on_head_change_dirty_reviewer_ignored_write_and_missing_manifest(self):
+        cases = ("head_changed", "dirty_reviewer", "ignored_write", "manifest_removed")
+        for case in cases:
+            with self.subTest(case=case):
+                self.ignored = set()
+                if case == "dirty_reviewer":
+                    self.data.update(role="reviewer", write=[])
+                else:
+                    self.data.update(role="implementer", write=["write.txt", "new.txt"])
+                self.manifest.with_suffix(".revoked").unlink(missing_ok=True)
+                scope = self.scope()
+                bundle = self.base / f"ctrl-{case}"
+                bundle.mkdir()
+                (bundle / "work").mkdir()
+                child = Mock(pid=234567)
+                child.poll.side_effect = [None, 0]
+                child.wait.return_value = -15
+                git_state = {"changed": False}
+
+                def dynamic_git(root, *args):
+                    if git_state["changed"]:
+                        if case == "head_changed" and args[0] == "rev-parse":
+                            return b"c" * 40
+                        if case == "dirty_reviewer" and args[0] == "diff":
+                            raise subprocess.CalledProcessError(1, ["git", "diff"])
+                    return self.git_result(root, *args)
+
+                def started(*args, **kwargs):
+                    if case == "manifest_removed":
+                        self.manifest.unlink()
+                    elif case == "ignored_write":
+                        self.ignored = {"write.txt"}
+                    else:
+                        git_state["changed"] = True
+                    return child
+
+                def fake_killpg(pgid, sig):
+                    if sig == 0:
+                        raise ProcessLookupError
+
+                patches = [
+                    patch.object(module, "git_bytes", side_effect=dynamic_git),
+                    patch.object(module.subprocess, "Popen", side_effect=started),
+                ]
+                if module.WINDOWS:
+                    patches.extend(
+                        [
+                            patch.object(module, "kill_on_close_job", return_value=object()),
+                            patch.object(module, "close_job"),
+                        ]
+                    )
+                else:
+                    patches.extend(
+                        [
+                            patch.object(module.os, "getpgid", return_value=234567),
+                            patch.object(module.os, "killpg", side_effect=fake_killpg),
+                        ]
+                    )
+                with patches[0], patches[1], patches[2], patches[3]:
+                    rc = module.supervise(bundle, scope, ["/synthetic/client"])
+                self.assertEqual(rc, -15)
+                status = module.controller_status(bundle)
+                expected_reason = "manifest_removed" if case == "manifest_removed" else "grant_ended"
+                self.assertEqual(status["reason"], expected_reason)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process group cleanup")
+    def test_posix_supervisor_terminates_process_group_including_grandchildren(self):
+        scope = self.scope()
+        bundle = self.base / "posix-pg"
+        bundle.mkdir()
+        (bundle / "work").mkdir()
+        pid_file = self.base / "grandchild.pid"
+        script = (
+            "import pathlib, subprocess, sys, time\n"
+            "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(grandchild.pid))\n"
+            "time.sleep(60)\n"
+        )
+
+        def revoke_once_ready():
+            deadline = time.monotonic() + 10.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.manifest.with_suffix(".revoked").touch()
+
+        import threading
+
+        worker = threading.Thread(target=revoke_once_ready, daemon=True)
+        worker.start()
+        module.supervise(bundle, scope, [sys.executable, "-c", script])
+        worker.join(timeout=5)
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 5.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, "Grandchild process survived supervisor revocation")
+        self.assertEqual(module.controller_status(bundle)["reason"], "grant_ended")
+
+    def test_own_dispatch_allows_hyphenated_ids_and_windows_case_insensitive_workspace(self):
+        scope = self.scope()
+        with (
+            patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_fixture"}),
+            patch.object(module, "orca", side_effect=self.own_orca),
+        ):
+            for dispatch_id in (
+                "ctx_fixture-alpha-1",
+                "ctx_AbC-123_xyz",
+            ):
+                with self.subTest(dispatch_id=dispatch_id):
+                    state = scope.own_dispatch(dispatch_id, "task_abc")
+                    self.assertEqual(state["taskId"], "task_abc")
+            for bad_id in ("ctx_", "ctx_bad;rm", "other_123", ""):
+                with self.subTest(bad_id=bad_id), self.assertRaises(ValueError):
+                    scope.own_dispatch(bad_id)
+
+        win_ws = "repo::" + str(self.root).upper().replace("/", "\\") + "\\"
+        win_state = {"terminal": "term_fixture", "workspace": win_ws, "taskId": "task_abc"}
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_fixture"}),
+            patch.object(module, "orca", return_value=win_state),
+        ):
+            self.assertEqual(scope.own_dispatch("ctx_win-1", "task_abc"), win_state)
+        other_state = {
+            "terminal": "term_fixture",
+            "workspace": r"repo::C:\Other\Workspace",
+            "taskId": "task_abc",
+        }
+        with (
+            patch.object(module, "WINDOWS", True),
+            patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_fixture"}),
+            patch.object(module, "orca", return_value=other_state),
+        ):
+            with self.assertRaises(PermissionError):
+                scope.own_dispatch("ctx_win-2", "task_abc")
+
+    def test_report_and_request_scope_enforce_cli_payload_caps_without_premature_revocation(self):
+        scope = self.scope()
+        with (
+            patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_fixture"}),
+            patch.object(module, "orca", side_effect=self.own_orca) as orca,
+        ):
+            for bad_body in (
+                "x" * (module.MAX_REPORT_BODY + 1),
+                '"' * (module.MAX_CLI_CHARS // 2 + 100),
+                "bad\x00body",
+            ):
+                with self.subTest(body_len=len(bad_body)):
+                    with self.assertRaises(ValueError):
+                        scope.call(
+                            "report",
+                            {
+                                "outcome": "succeeded",
+                                "body": bad_body,
+                                "task_id": "task_abc",
+                                "dispatch_id": "ctx_abc",
+                            },
+                        )
+            orca.assert_not_called()
+            # Scope must NOT be revoked when report failed pre-send validation.
+            self.assertFalse(self.manifest.with_suffix(".revoked").exists())
+            self.assertEqual(scope.call("read_file", {"path": "read.txt"})["text"], "read only")
+
+            for bad_question in (
+                "   ",
+                "q" * (module.MAX_QUESTION_CHARS + 1),
+                '"' * (module.MAX_CLI_CHARS // 2 + 100),
+                "bad\x00question",
+            ):
+                with self.subTest(question_len=len(bad_question)):
+                    with self.assertRaises(ValueError):
+                        scope.call("request_scope", {"question": bad_question})
+            orca.assert_not_called()
+
+    def test_request_scope_verifies_own_dispatch_when_configured(self):
+        scope = self.scope()
+        with (
+            patch.dict(
+                os.environ,
+                {"ORCA_TERMINAL_HANDLE": "term_fixture", "ORCA_DISPATCH_ID": "ctx_abc-1"},
+            ),
+            patch.object(module, "orca", side_effect=self.own_orca) as orca,
+        ):
+            scope.call("request_scope", {"question": "Need another file"})
+            self.assertEqual(orca.call_args_list[0].args, ("worker-show", "--dispatch", "ctx_abc-1"))
+            self.assertEqual(orca.call_args_list[1].args[0], "ask")
+            with self.assertRaises(PermissionError):
+                scope.call(
+                    "request_scope",
+                    {"question": "Mismatch", "dispatch_id": "ctx_other-2"},
+                )
+
+        with (
+            patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "different"}),
+            patch.object(module, "orca", side_effect=self.own_orca) as orca,
+        ):
+            with self.assertRaises(PermissionError):
+                scope.call(
+                    "request_scope",
+                    {"question": "Wrong terminal", "dispatch_id": "ctx_abc-1"},
+                )
+            self.assertEqual([c.args[0] for c in orca.call_args_list], ["worker-show"])
+
+    def test_main_formats_expected_errors_cleanly_without_traceback(self):
+        missing = self.base / "does-not-exist.json"
+        result = subprocess.run(
+            [sys.executable, "-I", str(module.SELF), "validate", "--manifest", str(missing)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("task-scope:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+        bad_manifest = self.base / "bad.json"
+        bad_manifest.write_text("{}")
+        result2 = subprocess.run(
+            [sys.executable, "-I", str(module.SELF), "validate", "--manifest", str(bad_manifest)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result2.returncode, 1)
+        self.assertIn("task-scope: Unsupported manifest fields/version", result2.stderr)
+        self.assertNotIn("Traceback", result2.stderr)
 
 
 def junction(link, target):

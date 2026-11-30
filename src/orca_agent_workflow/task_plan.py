@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -20,6 +21,9 @@ from typing import Any
 from orca_agent_workflow import task_scope
 
 BLOCK = re.compile(r"^```agent-task\n(.*?)\n```$", re.MULTILINE | re.DOTALL)
+STATUS_LINE = re.compile(
+    r'status:[ \t]*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\']+))(?:[ \t]+#.*)?[ \t]*$'
+)
 STANDARDS = ["AGENTS.md"]
 IMPLEMENTER_CONTEXT = [".agents/docs/roles/implementer.md"]
 REVIEWER_CONTEXT = [
@@ -27,10 +31,17 @@ REVIEWER_CONTEXT = [
     ".agents/skills/review-pr/SKILL.md",
     ".agents/skills/review-pr/references/reviewer.md",
 ]
+REVIEW_EVIDENCE = (
+    "base-AGENTS.md",
+    "changed-paths.txt",
+    "full.diff",
+    "sensitive-paths.txt",
+)
+OPTIONAL_REVIEW_EVIDENCE = ("coordinator-checks.md",)
 
 
-def git(root: Path, *args: str) -> str:
-    return task_scope.git_bytes(root, *args).decode()
+def git(root: Path, *args: str, errors: str = "strict") -> str:
+    return task_scope.git_bytes(root, *args).decode("utf-8", errors=errors)
 
 
 def strings(value: Any, where: str) -> list[str]:
@@ -86,16 +97,84 @@ def sensitive_section(text: str) -> list[str]:
     return lines
 
 
+def frontmatter_status(text: str) -> str | None:
+    """Return the single status value from a leading YAML frontmatter block, or None."""
+    lines = text.splitlines()
+    if not lines or lines[0].rstrip(" \t") != "---":
+        return None
+    end = None
+    for index, line in enumerate(lines[1:], start=1):
+        if line.rstrip(" \t") == "---":
+            end = index
+            break
+    if end is None:
+        return None
+    statuses: list[str | None] = []
+    for line in lines[1:end]:
+        if re.match(r"status:[ \t]*", line):
+            match = STATUS_LINE.fullmatch(line)
+            statuses.append(
+                next(g for g in match.groups() if g is not None) if match else None
+            )
+    if len(statuses) != 1:
+        return None
+    return statuses[0]
+
+
 def require_approved(root: Path, spec: str) -> None:
     """The spec must be approved and committed unchanged at HEAD before it grants anything."""
-    status = re.search(r"^status:\s*(\w+)", (root / spec).read_text(encoding="utf-8"), re.MULTILINE)
-    if not status or status.group(1) not in ("approved", "implemented"):
+    status = frontmatter_status((root / spec).read_text(encoding="utf-8"))
+    if status not in ("approved", "implemented"):
         raise ValueError("The spec must have status approved before planning")
     try:
         task_scope.git_bytes(root, "diff", "--quiet", "HEAD", "--", spec)
         task_scope.git_bytes(root, "cat-file", "-e", f"HEAD:{spec}")
     except subprocess.CalledProcessError as exc:
         raise ValueError("Commit the approved spec unchanged before planning") from exc
+
+
+def is_readable_regular_file(root: Path, value: str) -> bool:
+    """True when value is an existing regular file with one link and no symlinks."""
+    try:
+        task_scope.relative(value)
+        p = root / value
+        if not p.parent.is_dir():
+            return False
+        linfo = p.lstat()
+        if not stat.S_ISREG(linfo.st_mode) or linfo.st_nlink != 1:
+            return False
+        if getattr(linfo, "st_file_attributes", 0) & task_scope.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        if p.resolve() != p:
+            return False
+    except (ValueError, OSError, RuntimeError):
+        return False
+    return True
+
+
+def diff_entries(
+    root: Path, flags: tuple[str, ...], base: str, head: str
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Return (changed, deleted, new_modes) between base and head."""
+    raw = git(root, "diff", "--raw", "-z", *flags, base, head, errors="replace")
+    tokens = raw.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    changed: list[str] = []
+    deleted: list[str] = []
+    modes: dict[str, str] = {}
+    for i in range(0, len(tokens) - 1, 2):
+        meta = tokens[i].lstrip(":").split()
+        path = tokens[i + 1]
+        if len(meta) < 5 or not path:
+            continue
+        new_mode, status = meta[1], meta[4]
+        if status.startswith("D"):
+            deleted.append(path)
+        else:
+            changed.append(path)
+            modes[path] = new_mode
+    return changed, deleted, modes
 
 
 def unique(values: list[str]) -> list[str]:
@@ -184,7 +263,14 @@ and deviations, assumptions and risks.
     return out
 
 
-def plan_reviewer(root: Path, spec: str, block: dict[str, Any], hours: float, base: str) -> Path:
+def plan_reviewer(
+    root: Path,
+    spec: str,
+    block: dict[str, Any],
+    hours: float,
+    base: str,
+    coordinator_checks: Path | None = None,
+) -> Path:
     head = git(root, "rev-parse", "HEAD").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("--base must be a full commit SHA")
@@ -192,38 +278,43 @@ def plan_reviewer(root: Path, spec: str, block: dict[str, Any], hours: float, ba
     policy = trusted(root, base)
     evidence = root / ".tmp/agent-reviews" / head
     evidence.mkdir(parents=True, exist_ok=True)
-    (evidence / "base-AGENTS.md").write_text(git(root, "show", f"{base}:AGENTS.md"), encoding="utf-8", newline="\n")
-    flags = ("--no-renames", "--no-ext-diff", "--no-textconv", "--text")
-    (evidence / "full.diff").write_text(git(root, "diff", *flags, base, head), encoding="utf-8", newline="\n")
-    deleted = [
-        p
-        for p in git(
-            root, "diff", "--name-only", "-z", *flags, "--diff-filter=D", base, head
-        ).split("\0")
-        if p
-    ]
-    changed = [
-        p
-        for p in git(
-            root, "diff", "--name-only", "-z", *flags, "--diff-filter=d", base, head
-        ).split("\0")
-        if p
-    ]
-    (evidence / "changed-paths.txt").write_text("\n".join(changed + deleted) + "\n", encoding="utf-8", newline="\n")
+    try:
+        base_agents = git(root, "show", f"{base}:AGENTS.md", errors="replace")
+    except subprocess.CalledProcessError:
+        base_agents = f"(AGENTS.md absent at base {base})\n"
+    (evidence / "base-AGENTS.md").write_text(base_agents, encoding="utf-8", newline="\n")
+    flags = ("--no-renames", "--no-ext-diff", "--no-textconv")
+    (evidence / "full.diff").write_text(
+        git(root, "diff", *flags, base, head, errors="replace"), encoding="utf-8", newline="\n"
+    )
+    changed, deleted, modes = diff_entries(root, flags, base, head)
+    (evidence / "changed-paths.txt").write_text(
+        "\n".join(changed + deleted) + "\n", encoding="utf-8", newline="\n"
+    )
     patterns = task_scope.sensitive_patterns(policy["sensitive_extra"])
     sensitive = [p for p in changed if task_scope.is_sensitive(p, patterns)] + [
         f"{p} (deleted)" for p in deleted if task_scope.is_sensitive(p, patterns)
     ]
-    (evidence / "sensitive-paths.txt").write_text("\n".join(sensitive) + "\n", encoding="utf-8", newline="\n")
-    readable = []
-    for path in changed:
-        try:
-            task_scope.relative(path)
-        except ValueError:
-            continue  # credential-pattern paths stay unreadable; the diff still shows them
-        readable.append(path)
+    (evidence / "sensitive-paths.txt").write_text(
+        "\n".join(sensitive) + "\n", encoding="utf-8", newline="\n"
+    )
+    if coordinator_checks is not None:
+        checks_text = coordinator_checks.read_text(encoding="utf-8", errors="replace")
+        (evidence / "coordinator-checks.md").write_text(
+            checks_text, encoding="utf-8", newline="\n"
+        )
+    readable = [
+        path
+        for path in changed
+        if modes.get(path) in ("100644", "100755") and is_readable_regular_file(root, path)
+    ]
     rel = evidence.relative_to(root).as_posix()
-    files = sorted(f"{rel}/{p.name}" for p in evidence.iterdir() if p.is_file())
+    files = [f"{rel}/{name}" for name in REVIEW_EVIDENCE]
+    for name in OPTIONAL_REVIEW_EVIDENCE:
+        candidate = f"{rel}/{name}"
+        if is_readable_regular_file(root, candidate):
+            files.append(candidate)
+    files.sort()
     read = unique(
         STANDARDS + REVIEWER_CONTEXT + [spec] + readable + block["review"]["read"] + files
     )
@@ -282,17 +373,24 @@ def main() -> int:
         "(required for reviewers; implementers default to the merge base with origin/HEAD)",
     )
     parser.add_argument("--hours", type=float, default=3.0)
+    parser.add_argument(
+        "--coordinator-checks",
+        type=Path,
+        help="Optional coordinator check summary copied to coordinator-checks.md for reviewers",
+    )
     args = parser.parse_args()
     root = task_scope.project_root().resolve()
     spec = args.spec
     task_scope.relative(spec)
     block = load_block(root / spec)
     if args.role == "implementer":
+        if args.coordinator_checks is not None:
+            parser.error("--coordinator-checks is only supported for reviewers")
         out = plan_implementer(root, spec, block, args.hours, args.base)
     else:
         if not args.base:
             parser.error("--base is required for reviewers")
-        out = plan_reviewer(root, spec, block, args.hours, args.base)
+        out = plan_reviewer(root, spec, block, args.hours, args.base, args.coordinator_checks)
     print(json.dumps({"manifest": str(out / "scope.json"), "brief": str(out / "brief.md")}))
     return 0
 

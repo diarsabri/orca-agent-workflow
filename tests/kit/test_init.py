@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("ORCA_AGENT_WORKFLOW_RUNTIME") or ROOT / "src")
@@ -223,6 +224,7 @@ class InitTests(unittest.TestCase):
         # Only deliberate platform splits may skip; anything else is lost coverage.
         platform_only = {
             "Windows broker path",
+            "POSIX process group cleanup",
             "Probes create canaries in /tmp; qualification is POSIX-only",
             "8.3 short names are disabled on this volume",
             "Creating symlinks needs Windows Developer Mode or admin rights",
@@ -385,6 +387,106 @@ class InitTests(unittest.TestCase):
         self.assertIn("exact model", result.stderr)
         path.write_text(original)
         self.assertEqual(self.launcher("check").returncode, 0)
+
+    def test_detect_resilient_to_malformed_package_json_non_utf8_and_test_dirs(self):
+        # Malformed JSON, non-object JSON, and non-dict scripts do not crash detect().
+        for raw in ("{not-valid-json", "[]", json.dumps({"scripts": None})):
+            folder = self.base / f"node-case-{abs(hash(raw))}"
+            folder.mkdir()
+            (folder / "package.json").write_text(raw, encoding="utf-8")
+            with self.subTest(raw=raw):
+                self.assertEqual(install.detect(folder), ("node", []))
+        # Directory matching tests/test*.py does not raise IsADirectoryError.
+        py_dir = self.base / "py-dir-case"
+        (py_dir / "tests/test_pkg.py").mkdir(parents=True)
+        self.assertEqual(install.detect(py_dir), ("python", []))
+        # Non-UTF-8 test file does not raise UnicodeDecodeError.
+        py_bin = self.base / "py-bin-case"
+        (py_bin / "tests").mkdir(parents=True)
+        (py_bin / "tests/test_binary.py").write_bytes(b"\xff\xfeimport unittest\n")
+        self.assertEqual(install.detect(py_bin), ("python", []))
+
+    def test_origin_repository_supports_non_github_remotes_and_ssh_aliases(self):
+        cases = (
+            ("https://github.com/org/app.git", "org/app"),
+            ("git@github.com:org/app.git", "org/app"),
+            ("https://gitlab.com/team/subteam/service.git", "team/subteam/service"),
+            ("git@gitlab.com:team/subteam/service.git", "team/subteam/service"),
+            ("https://bitbucket.org/acme/widget.git", "acme/widget"),
+            ("git@bitbucket.org:acme/widget.git", "acme/widget"),
+            ("https://git.corp.internal/platform/api", "platform/api"),
+            ("ssh://git@ghe.internal:2222/platform/api.git", "platform/api"),
+            ("work-gh:org/repo.git", "org/repo"),
+            ("git@my-ssh-alias:org/repo/", "org/repo"),
+        )
+        for remote, expected in cases:
+            with self.subTest(remote=remote):
+                self.assertEqual(install.parse_remote_repository(remote), expected)
+        for invalid in (
+            "",
+            "/tmp/bare/repo.git",
+            "file:///tmp/org/repo.git",
+            "C:/Users/example/repo",
+            "https://example.com/single.git",
+            "https://github.com/org/../escape",
+            "https://github.com/org/bad;cmd",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(install.parse_remote_repository(invalid))
+        # End-to-end init picks up a GitLab subgroup remote cleanly.
+        self.target.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.target)], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.target),
+                "remote",
+                "add",
+                "origin",
+                "git@gitlab.com:acme/platform/service.git",
+            ],
+            check=True,
+        )
+        result = self.run_cli("init", "--target", str(self.target), "--coordinator", "claude", "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads((self.target / ".agents/workflow.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["project"]["repository"], "acme/platform/service")
+
+    def test_non_ascii_folder_name_falls_back_to_local_project(self):
+        unicode_target = self.base / "プロジェクト"
+        result = self.run_cli("init", "--target", str(unicode_target), "--coordinator", "claude", "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads((unicode_target / ".agents/workflow.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["project"]["repository"], "local/project")
+        self.assertEqual(config["project"]["name"], "プロジェクト")
+
+    def test_missing_template_planner_profile_reports_clear_error_not_blank_stopiteration(self):
+        import argparse
+
+        args = argparse.Namespace(
+            name="Demo",
+            repository="example/demo",
+            stack="other",
+            check=[],
+            coordinator="unknown-agent",
+            antigravity_planner=None,
+        )
+        with self.assertRaisesRegex(ValueError, "No enabled planner profile"):
+            install.render_config(self.target, args)
+        # Main CLI also never prints a blank error if a StopIteration occurs.
+        import io
+
+        stderr = io.StringIO()
+        with (
+            patch.object(install, "plan", side_effect=StopIteration()),
+            patch.object(sys, "argv", ["init", "--target", str(self.target)]),
+            patch.object(sys, "stderr", stderr),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                install.main()
+            self.assertEqual(raised.exception.code, 1)
+        self.assertIn("StopIteration", stderr.getvalue())
 
 
 class MigrateTests(unittest.TestCase):

@@ -2,89 +2,74 @@
 
 ```mermaid
 flowchart LR
-    U[User] --> P[Strong planner / coordinator]
+    U[User] --> P[Planner / Coordinator]
     P --> S[Approved committed spec]
-    S --> M[Task manifest and brief]
+    S --> M[Task manifest & brief]
     M --> I[Scoped implementer]
     I --> D[Changes + report]
-    D --> G[Coordinator checks in isolated container]
+    D --> G[Coordinator checks in offline container]
     G --> R[Fresh independent reviewer]
     R --> E[Revision-bound evidence gate]
     E --> H[Human PR merge]
-    O[Orca workspaces and tasks] --- P
+    O[Orca workspaces & tasks] --- P
     O --- I
 ```
 
-The spec is both the implementation contract and the file-access request. The
-planner handles discovery and task design; the implementer receives a bounded
-brief rather than the coordinator's entire permissions or conversation.
+## Core design principles
 
-`plan` (`task_plan.py`) creates exact-path manifests and readable briefs. `task_scope.py`
-serves only file read/write, scoped questions/mailbox and reporting. It snapshots
-reviewer inputs and supervises the exact client it launched until completion,
-revocation or expiry. Its prepare/probe/launch receipts bind executable and input
-bytes; they are local operator evidence rather than remote attestation.
+1. **Role separation.** Planning needs full codebase context; implementation benefits from a narrow, explicit file scope; review needs a fresh context and the complete diff. Separating those roles makes permission boundaries and handoffs explicit across providers.
+2. **Spec as access contract.** An approved, committed spec under `specs/` defines both acceptance criteria and exact `read`, `write`, and `sensitive` paths. Workers cannot expand their own scope.
+3. **Policy read from the reviewed base commit.** Neither a feature branch nor a worker can weaken its own rules: `scope prepare` and `review-gate` load `.agents/workflow.json` via `git show <base>:.agents/workflow.json`, never from the working tree.
+4. **Thin repository footprint.** Adopting projects receive **27 files** (shared contract, `.agents/workflow.json`, thin `.agents/workflow.py` launcher, skills, and thin client adapters) and zero runtime code unless `--vendor` is requested. See [installed-files.md](installed-files.md).
 
-`codex_review.py` copies permitted inputs into a separate review folder and uses
-a locally qualified permission profile. It owns and cleans up its child process.
-`review-gate` (`review_gate.py`) rejects stale, incomplete, failed or inconsistent records. The
-coordinator still verifies the actual report and receipt; a validator cannot prove
-that a model read a diff or detect forged operator-controlled evidence.
+---
 
-The gate runner builds from a trusted committed Dockerfile and explicit inputs,
-then streams a checkout snapshot into a disposable local container. No checkout
-bind mount, forwarded project environment or runtime network is granted. Adopting
-an application runtime is a project decision: the bundled image is deliberately
-small and only supports standard-library Python checks initially.
+## Runtime pinning & trust anchor
 
-Canonical skills are under `.agents/skills`. Claude and OpenCode files are thin
-discovery adapters. The scaffolder copies an explicit manifest; it does not alter
-global settings, authentication, provider subscriptions or Orca itself.
+The runtime lives in the zero-dependency Python 3.11+ package `orca-agent-workflow` (`src/orca_agent_workflow/`).
 
-An application receives only what the workflow uses at run time: one configuration
-file (`.agents/workflow.json`), the launcher, skills, agent-facing docs and the project
-guide under `.agents/`, the Claude adapters, plus merged `AGENTS.md`,
-`CLAUDE.md` and ignore/attribute rules. Nothing is written under the application's
-`docs/`, `tests/` or `specs/`. OpenCode commands (`--opencode`) and the pre-push hook
-(`--pre-push-hook`) are opt-in. The kit's own tests, human-facing docs and release
-checks stay in this repository; its CI runs the runtime tests against a freshly
-installed project.
+- Each adopting project pins one version in `.agents/workflow.json` (`runtime.version`).
+- `.agents/workflow.py` dispatches to `.agents/runtime/` when vendored, or runs `uvx orca-agent-workflow@<version>` otherwise.
+- Every command except `init`, `migrate`, and `review-gate` refuses to run if its runtime version differs from the project pin.
+- `review-gate` checks itself against the runtime pin at the reviewed `--base` commit, so a branch editing `.agents/workflow.json` or `.agents/workflow.py` gains no authority until reviewed and merged.
 
-## Getting started without learning the internals
+### The three Git revisions
 
-The runtime is the `orca-agent-workflow` package under `src/`. A project pins one
-version in `.agents/workflow.json` and runs it through `.agents/workflow.py`, which
-uses the vendored copy in `.agents/runtime/` when present and otherwise
-`uvx orca-agent-workflow@<version>`. Every command except `init`, `migrate` and
-`review-gate` refuses to act when its version differs from the project's pin;
-`review-gate` instead checks itself against the pin of the reviewed base. `init`
-installs the package's `template/` (leading dots are dropped from stored paths so
-packaging keeps them), previews by default and never replaces a file. The broker and
-review gate read the policy with `git show <base>:.agents/workflow.json`, never from
-the working tree or from a file beside the runtime, so a branch cannot widen its own
-policy and workers do not see runtime code in their checkout.
+During adoption and task execution, `adoption.py` tracks three distinct Git references:
 
-The installed `workflow.py start` checks the contract, local tools and committed
-checkout, then opens a fresh Orca worktree from that explicit commit. It supplies
-the coordinator with the task and planning instructions; it does not launch an
-implementation worker or bypass spec approval. Success requires an agent handle
-and a confirmed prompt-delivery receipt. Uncertain launches are never retried as
-fresh requests. `status` and dry-run previews make the next action visible without
-starting a session.
+| Revision | What it represents | Why it matters |
+| --- | --- | --- |
+| **Workspace `HEAD`** | Current checkout commit | What `start` branches from and what `plan` records as the task baseline. |
+| **Gate base (`origin/HEAD`)** | Trusted remote default branch | Recommended ref for building the trusted Docker gate image. |
+| **Worker policy base (`merge-base`)** | Common ancestor of the task branch and base | Commit from which `scope prepare` reads trusted `.agents/workflow.json` policy. |
 
-## A portable setup skill
+---
 
-`skills/setup-orca-workflow` is the standalone distribution entry point. The Skills
-CLI copies its instructions, helper and references into
-the chosen agent's skill directory. It has no dependency on sibling files from
-the original repository checkout.
+## Component & module map
 
-The helper handles Orca discovery and bootstrap. The skill invokes the versioned
-package through uvx. Its `init` previews the target, installs missing files with
-`--apply` and writes candidates for files needing a semantic merge. The runtime
-version is recorded in the application's `.agents/workflow.json`.
+| Component | Module(s) | Responsibility |
+| --- | --- | --- |
+| **CLI & version guard** | `cli.py`, `__main__.py`, `executables.py`, `.agents/workflow.py` | Routes the 13 subcommands, enforces version pinning against `.agents/workflow.json`, and resolves host executables safely across POSIX and Windows. |
+| **Adoption & migration** | `install.py`, `migrate.py`, `adoption.py`, `skills/setup-orca-workflow/scripts/adopt.py` | Safe non-overwriting scaffold (`init`), `.tmp/orca-agent-workflow/merge/` staging, v1 `migrate`, revision discovery, and Orca bootstrap. |
+| **Task intake & contract checks** | `start.py`, `check_sync.py`, `doctor.py` | Launches fresh Orca worktrees with non-retrying launch receipts (`start`/`status`), validates skill/adapter parity (`check`), and checks local prerequisites (`doctor`). |
+| **Task planning** | `task_plan.py`, `sensitive.json` | Parses an approved spec's `agent-task` JSON, validates paths and sensitive declarations, and writes manifests/briefs under `.tmp/agent-tasks/`. |
+| **Scoped worker broker & supervision** | `task_scope.py`, `resume_dispatch.py` | Freezes single-file MCP broker bundles (`prepare`), runs self-probes (`probe`), supervises Claude with file-only tools (`launch`/`serve`/`revoke`), and handles macOS Claude folder-trust handoffs (`resume-dispatch`). |
+| **Isolated & native checks** | `run_gates.py`, `gate.Dockerfile`, `native.py` | Builds trusted Docker images from committed refs and runs checks against clean Git snapshots with `--network=none` (`gate`), plus reviewed macOS/Xcode simulator tests (`native-check`). |
+| **Independent review & evidence gate** | `codex_review.py`, `review_gate.py` | Qualifies and runs frozen-input read-only Codex reviews (`codex-review`), and validates revision-bound review receipts, base policy hashes, coverage, and sensitive-file checks (`review-gate`). |
+| **Skills & recovery** | `.agents/skills/*`, `session_context.py` | Canonical markdown procedures (5 project skills + 1 standalone setup skill) and model-free Claude/Codex JSONL transcript recovery. |
 
-The agent handles project-specific decisions: preserving custom rules, reconciling
-existing recovery procedures, selecting available models and configuring meaningful
-checks plus a reviewed runtime. A successful file copy is explicitly not worker
-readiness. The application owns its reviewed configuration after adoption.
+---
+
+## Packaging & portability
+
+- **Template storage:** Scaffold files live under `src/orca_agent_workflow/template/` without leading dots (`agents/`, `claude/`, `opencode/`, `githooks/`, `gitignore`, `gitattributes`) so wheel builds preserve every file; `install.py` restores leading dots and version-pins documentation URLs (`/blob/main/` → `/blob/v<version>/`) on install.
+- **Standalone setup skill:** `skills/setup-orca-workflow/` is self-contained (its own `SKILL.md`, `scripts/adopt.py`, `references/adoption.md`, and `LICENSE`) so it installs cleanly via Skills CLI (`npx skills add ... --copy`) with no dependency on a local clone of this repository.
+
+---
+
+## Related docs
+
+- [Skills guide](skills.md) — What each of the 6 skills does and when it runs.
+- [Installed files & CLI reference](installed-files.md) — Exact file inventory and all 13 `workflow.py` commands.
+- [Security model](security.md) — Detailed confinement mechanics and threat-model boundaries.
+- [Compatibility](compatibility.md) — Supported clients, OS caveats, and qualification requirements.

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = (
     Path(__file__).resolve().parents[2]
@@ -199,6 +200,25 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("original request", result.stdout)
         self.assertIn("[EVENT TRUNCATED]", result.stdout)
         self.assertEqual(path.read_bytes(), before)
+
+    def test_same_cwd_case_sensitivity_by_platform(self):
+        with patch.object(reader.sys, "platform", "darwin"):
+            self.assertTrue(reader.same_cwd("/Users/example/Project/", "/users/example/project"))
+            self.assertFalse(reader.same_cwd("/Users/example/Other", "/users/example/project"))
+            self.assertFalse(reader.same_cwd("", "/users/example/project"))
+        with patch.object(reader.sys, "platform", "win32"):
+            self.assertTrue(reader.same_cwd("C:/Users/example/Project", "c:/users/example/project"))
+            self.assertFalse(reader.same_cwd(None, "c:/users/example/project"))
+        with patch.object(reader.sys, "platform", "linux"):
+            self.assertFalse(reader.same_cwd("/home/example/Project", "/home/example/project"))
+            self.assertTrue(reader.same_cwd("/home/example/Project/", "/home/example/Project"))
+
+    def test_template_session_context_is_byte_for_byte_identical(self):
+        template_script = (
+            Path(__file__).resolve().parents[2]
+            / "src/orca_agent_workflow/template/agents/skills/session-recover/scripts/session_context.py"
+        )
+        self.assertEqual(SCRIPT.read_bytes(), template_script.read_bytes())
 
 
 if __name__ == "__main__":

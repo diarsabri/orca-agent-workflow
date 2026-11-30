@@ -14,17 +14,28 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+try:
+    from orca_agent_workflow import executables as _executables
+except ImportError:  # Standalone frozen bundle executed under `python -I`
+    _executables = None
+
 SELF = Path(__file__).resolve()
 LIMIT = 2_000_000
 PAGE = 8_000
+MAX_REPORT_BODY = 24_000
+MAX_QUESTION_CHARS = 16_000
+MAX_ID_CHARS = 512
+MAX_CLI_CHARS = 28_000
 # Fixed worker boundary. The approved per-task allowlist is the primary control;
 # these categories should not need routine updates (see .agents/docs/task-permissions.md).
 WORKFLOW_DIRS = {".agents", ".claude", ".codex", ".opencode", ".github", ".githooks"}
@@ -62,39 +73,113 @@ WINDOWS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
     f"{kind}{n}" for kind in ("com", "lpt") for n in "123456789"
 }
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+BATCH_SUFFIXES = (".cmd", ".bat")
+_BATCH_CANDIDATE_SUFFIXES = (
+    ".cmd",
+    ".bat",
+    ".CMD",
+    ".BAT",
+    ".cmd.",
+    ".bat.",
+    ".cmd ",
+    ".bat ",
+)
 
 
-def host_executable(name: str, root: Path | None = None, suffixes: tuple = (".exe",)) -> str:
+def reject_batch_launcher(executable: str, name: str | None = None) -> str:
+    """Refuse Windows .cmd/.bat launchers, including trailing-dot/space variants."""
+    if _executables is not None:
+        return _executables.reject_batch_launcher(executable, name, windows=WINDOWS)
+    if WINDOWS:
+        cleaned = PureWindowsPath(executable).name.rstrip(". ").casefold()
+        if cleaned.endswith(BATCH_SUFFIXES):
+            if name:
+                raise ValueError(
+                    f"{executable} is a batch launcher; install or put native {name}.exe first on PATH"
+                )
+            raise ValueError(
+                f"{executable} is a batch launcher; put a native .exe executable first on PATH"
+            )
+    return executable
+
+
+def host_executable(
+    name: str,
+    root: Path | None = None,
+    suffixes: tuple[str, ...] | None = None,
+    *,
+    reject_batch: bool = True,
+) -> str:
     """Absolute program from absolute PATH entries outside the checkout. Windows would
     otherwise search the current directory first, which is often the branch under test."""
+    if _executables is not None:
+        return _executables.host_executable(
+            name, root, suffixes, windows=WINDOWS, reject_batch=reject_batch
+        )
+    if WINDOWS and reject_batch:
+        reject_batch_launcher(name)
+    resolved_root = root.resolve() if root is not None else None
+    search_suffixes = ((".exe",) if WINDOWS else ("",)) if suffixes is None else suffixes
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        folder = Path(entry.strip('"'))
+        cleaned = entry.strip('"')
+        if not cleaned:
+            continue
+        folder = Path(cleaned)
         if not folder.is_absolute():
             continue
-        for suffix in suffixes:
+        for suffix in search_suffixes:
             candidate = folder / (name + suffix)
-            if candidate.is_file():
-                resolved = candidate.resolve()
-                if root is not None and resolved.is_relative_to(root.resolve()):
+            try:
+                if not candidate.is_file():
                     continue
-                return str(resolved)
+                if not WINDOWS and not os.access(candidate, os.X_OK):
+                    continue
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved_root is not None and resolved.is_relative_to(resolved_root):
+                continue
+            if WINDOWS and reject_batch:
+                reject_batch_launcher(str(resolved), name)
+            return str(resolved)
+        if WINDOWS and reject_batch:
+            for batch_suffix in _BATCH_CANDIDATE_SUFFIXES:
+                candidate = folder / (name + batch_suffix)
+                try:
+                    if not candidate.is_file():
+                        continue
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                if resolved_root is not None and resolved.is_relative_to(resolved_root):
+                    continue
+                reject_batch_launcher(str(resolved), name)
     raise FileNotFoundError(f"{name} was not found on PATH outside the checkout")
 
 
-def claude_executable(root: Path) -> str | None:
-    if WINDOWS:
-        return host_executable("claude", root, (".exe", ".cmd"))
-    return shutil.which("claude")
+def claude_executable(root: Path | None = None) -> str:
+    if _executables is not None:
+        return _executables.claude_executable(root, windows=WINDOWS)
+    try:
+        return host_executable("claude", root, (".exe",) if WINDOWS else ("",), reject_batch=True)
+    except FileNotFoundError:
+        if WINDOWS:
+            raise FileNotFoundError(
+                "claude.exe was not found on PATH; install native claude.exe"
+            )
+        raise FileNotFoundError("claude was not found on PATH outside the checkout")
 
 
 def git_executable(root: Path | None = None) -> str:
     """Absolute Git outside the checkout; never resolved through the checkout or cwd."""
-    if not WINDOWS:
-        return "/usr/bin/git"
+    if _executables is not None:
+        return _executables.git_executable(root, windows=WINDOWS)
     try:
         return host_executable("git", root)
     except FileNotFoundError:
-        raise FileNotFoundError("git.exe was not found on PATH; install Git for Windows")
+        if WINDOWS:
+            raise FileNotFoundError("git.exe was not found on PATH; install Git for Windows")
+        raise FileNotFoundError("git was not found on PATH outside the checkout")
 
 
 def project_folder() -> Path:
@@ -109,7 +194,7 @@ def project_root(start: Path | None = None) -> Path:
     """The Git checkout the command runs in; the runtime no longer lives inside it."""
     folder = (start or Path.cwd()).resolve()
     output = subprocess.run(
-        [git_executable(), "-C", str(folder), "rev-parse", "--show-toplevel"],
+        [git_executable(folder), "-C", str(folder), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
         check=False,
@@ -352,17 +437,49 @@ def chunk(text: str, offset: Any = 0, limit: Any = PAGE) -> dict[str, Any]:
         end = offset + max(1, (end - offset) // 2)
 
 
-def orca_executable() -> str:
+def orca_executable(root: Path | None = None) -> str:
     """The Orca CLI. On Windows only an absolute native executable: cmd.exe re-parses a
     batch launcher's arguments, so worker-supplied question or report text could run."""
-    executable = os.environ.get("ORCA_CLI") or shutil.which("orca") or "orca"
+    if _executables is not None:
+        return _executables.orca_executable(root, windows=WINDOWS)
+    configured = os.environ.get("ORCA_CLI")
+    if configured:
+        if WINDOWS:
+            reject_batch_launcher(configured, "orca")
+            path = PureWindowsPath(configured)
+            # Compare the whole name: older Pythons report no suffix for "orca.cmd.", and
+            # Windows drops the trailing dot and runs the batch file.
+            if not path.is_absolute() or path.name.casefold() != "orca.exe":
+                raise ValueError(f"{configured} is not a native orca.exe; put it first on PATH")
+        return configured
+    try:
+        return host_executable("orca", root, (".exe",) if WINDOWS else ("",), reject_batch=True)
+    except FileNotFoundError:
+        if WINDOWS:
+            raise FileNotFoundError("orca.exe was not found on PATH; install native orca.exe")
+        raise FileNotFoundError("orca was not found on PATH outside the checkout")
+
+
+def _workspace_matches_root(workspace: str, root: Path) -> bool:
+    if "::" not in workspace:
+        return False
+    _, ws_path = workspace.split("::", 1)
+    if not ws_path:
+        return False
     if WINDOWS:
-        path = PureWindowsPath(executable)
-        # Compare the whole name: older Pythons report no suffix for "orca.cmd.", and
-        # Windows drops the trailing dot and runs the batch file.
-        if not path.is_absolute() or path.name.casefold() != "orca.exe":
-            raise ValueError(f"{executable} is not a native orca.exe; put it first on PATH")
-    return executable
+        return (
+            str(PureWindowsPath(ws_path)).casefold()
+            == str(PureWindowsPath(str(root))).casefold()
+        )
+    return ws_path == str(root)
+
+
+def _check_cli_payload_length(args: tuple[str, ...], label: str) -> None:
+    cmdline = subprocess.list2cmdline(["orca", "orchestration", *args, "--json"])
+    if len(cmdline) > MAX_CLI_CHARS:
+        raise ValueError(
+            f"{label} exceeds the safe CLI argument limit ({MAX_CLI_CHARS} characters)"
+        )
 
 
 def orca(*args: str) -> dict[str, Any]:
@@ -499,7 +616,11 @@ class Scope:
         return result
 
     def live(self) -> None:
-        if digest(self.manifest) != self.sha or self.manifest.with_suffix(".revoked").exists():
+        try:
+            current_sha = digest(self.manifest)
+        except FileNotFoundError as exc:
+            raise ScopeEnded("Task manifest removed") from exc
+        if current_sha != self.sha or self.manifest.with_suffix(".revoked").exists():
             raise ScopeEnded("Task authority changed or was revoked")
         if time.time() >= self.data["expires_at"]:
             raise ScopeEnded("Task grant expired")
@@ -612,7 +733,8 @@ class Scope:
         if (
             not handle
             or not isinstance(dispatch, str)
-            or not re.fullmatch(r"ctx_[a-z0-9]+", dispatch)
+            or len(dispatch) > MAX_ID_CHARS
+            or not re.fullmatch(r"ctx_[a-zA-Z0-9_-]+", dispatch)
         ):
             raise ValueError("An Orca-owned terminal and valid dispatch are required")
         state = orca("worker-show", "--dispatch", dispatch)
@@ -620,7 +742,7 @@ class Scope:
         if (
             state.get("terminal") != handle
             or not isinstance(workspace, str)
-            or not workspace.endswith("::" + str(self.root))
+            or not _workspace_matches_root(workspace, self.root)
         ):
             raise PermissionError("Dispatch does not belong to this task terminal/workspace")
         if task is not None and state.get("taskId") != task:
@@ -645,18 +767,35 @@ class Scope:
                 f.truncate(0)
                 f.write(data)
             return {"written": arguments["path"]}
-        if name == "request_scope" and keys == {"question"}:
-            if not os.environ.get("ORCA_TERMINAL_HANDLE") or not isinstance(
-                arguments["question"], str
+        if name == "request_scope" and {"question"} <= keys <= {"question", "dispatch_id"}:
+            question = arguments["question"]
+            if (
+                not os.environ.get("ORCA_TERMINAL_HANDLE")
+                or not isinstance(question, str)
+                or not question.strip()
+                or "\x00" in question
             ):
                 raise ValueError("Scope questions require an Orca terminal and text")
-            return orca(
+            if len(question) > MAX_QUESTION_CHARS:
+                raise ValueError(
+                    f"Scope question exceeds {MAX_QUESTION_CHARS} characters"
+                )
+            env_dispatch = os.environ.get("ORCA_DISPATCH_ID")
+            arg_dispatch = arguments.get("dispatch_id")
+            if arg_dispatch is not None and env_dispatch and arg_dispatch != env_dispatch:
+                raise PermissionError("Dispatch does not match the configured session dispatch")
+            dispatch_id = arg_dispatch if arg_dispatch is not None else (env_dispatch or None)
+            if dispatch_id is not None:
+                self.own_dispatch(dispatch_id)
+            ask_args = (
                 "ask",
                 "--from",
                 os.environ["ORCA_TERMINAL_HANDLE"],
                 "--question",
-                arguments["question"],
+                question,
             )
+            _check_cli_payload_length(ask_args, "Scope question")
+            return orca(*ask_args)
         if name == "mailbox" and {"dispatch_id"} <= keys <= {
             "dispatch_id",
             "message_id",
@@ -692,29 +831,44 @@ class Scope:
                 arguments.get("limit", PAGE),
             )
         if name == "report" and keys == {"outcome", "body", "task_id", "dispatch_id"}:
-            if arguments["outcome"] not in ("succeeded", "failed") or not all(
-                isinstance(arguments[k], str) for k in ("body", "task_id", "dispatch_id")
+            body = arguments["body"]
+            task_id = arguments["task_id"]
+            dispatch_id = arguments["dispatch_id"]
+            if (
+                arguments["outcome"] not in ("succeeded", "failed")
+                or not all(isinstance(v, str) for v in (body, task_id, dispatch_id))
+                or "\x00" in body
+                or "\x00" in task_id
+                or "\x00" in dispatch_id
             ):
                 raise ValueError("Invalid report")
-            self.own_dispatch(arguments["dispatch_id"], arguments["task_id"])
+            if len(body) > MAX_REPORT_BODY:
+                raise ValueError(
+                    f"Report body exceeds {MAX_REPORT_BODY} characters; summarize or store details in an approved file"
+                )
+            if len(task_id) > MAX_ID_CHARS:
+                raise ValueError(f"task_id exceeds {MAX_ID_CHARS} characters")
+            send_args = (
+                "send",
+                "--type",
+                "worker_done",
+                "--subject",
+                "Scoped worker report",
+                "--outcome",
+                arguments["outcome"],
+                "--body",
+                body,
+                "--task-id",
+                task_id,
+                "--dispatch-id",
+                dispatch_id,
+            )
+            _check_cli_payload_length(send_args, "Report body")
+            self.own_dispatch(dispatch_id, task_id)
             # Revoke once a send is attempted, even if its receipt is malformed,
             # so a worker cannot retry into a duplicate report.
             try:
-                return orca(
-                    "send",
-                    "--type",
-                    "worker_done",
-                    "--subject",
-                    "Scoped worker report",
-                    "--outcome",
-                    arguments["outcome"],
-                    "--body",
-                    arguments["body"],
-                    "--task-id",
-                    arguments["task_id"],
-                    "--dispatch-id",
-                    arguments["dispatch_id"],
-                )
+                return orca(*send_args)
             finally:
                 self.manifest.with_suffix(".revoked").touch()
         raise PermissionError("Tool or argument shape is outside the approved interface")
@@ -750,7 +904,8 @@ def tools(scope: Scope) -> list[dict[str, Any]]:
         tool(
             "request_scope",
             "Ask the coordinator. End your turn; on wake use mailbox. This grants no access.",
-            {"question": string},
+            {"question": string, "dispatch_id": string},
+            ["question"],
         ),
         tool(
             "mailbox",
@@ -846,7 +1001,8 @@ def serve(scope: Scope) -> None:
                 raise ValueError("Unsupported MCP method")
             response["result"] = result
         except ScopeEnded as exc:
-            scope.manifest.with_suffix(".revoked").touch()
+            if scope.manifest.parent.is_dir():
+                scope.manifest.with_suffix(".revoked").touch()
             response = error(-32602, str(exc), request_id)
         except Exception as exc:  # one bad request must not end the broker loop
             response = error(-32602, str(exc), request_id)
@@ -872,10 +1028,25 @@ def enabled_profile(policy: dict[str, Any], role: str, agent: str, model: str | 
     )
 
 
+CLAUDE_MODEL_ID = re.compile(
+    r"claude-(?:[a-z]+-\d+(?:[.-]\d+)*|\d+(?:[.-]\d+)*-[a-z]+(?:-\d+)*)(?:\[\d+[km]\])?",
+    re.ASCII,
+)
+
+
+def _exact_claude_model(model: str | None) -> bool:
+    try:
+        from orca_agent_workflow import review_gate
+
+        return review_gate.exact_model("claude", model)
+    except ImportError:
+        return isinstance(model, str) and bool(CLAUDE_MODEL_ID.fullmatch(model))
+
+
 def validate_model(role: str, model: str | None, policy: dict[str, Any]) -> None:
     if (
         not model
-        or not re.fullmatch(r"claude-[a-z0-9][a-z0-9._-]*", model)
+        or not _exact_claude_model(model)
         or not enabled_profile(policy, role, "claude", model)
     ):
         raise ValueError(
@@ -1022,6 +1193,255 @@ def verify_bundle(bundle: Path, scope: Scope) -> list[str]:
     return argv
 
 
+def _clean_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def _probe_stdio(scope: Scope, bundle: Path) -> list[str]:
+    """Spawn the frozen `python -I bundle/task_scope.py serve` over real stdio JSON-RPC."""
+    mcp = json.loads((bundle / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["task"]
+    command = mcp["command"]
+    frozen_script = bundle / "task_scope.py"
+    if not frozen_script.is_file():
+        raise ValueError("Frozen task_scope.py is missing from bundle")
+    if mcp.get("args", [])[:3] != ["-I", str(frozen_script), "serve"]:
+        raise ValueError("Bundle mcp.json does not invoke the frozen isolated broker")
+    git = git_executable(scope.root)
+    git_env = _clean_git_env()
+    checks: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="orca-scope-stdio-") as tmp:
+        tmp_root = Path(tmp).resolve()
+        repo = tmp_root / "repo"
+        repo.mkdir()
+        git_base = [
+            git,
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.autocrlf=false",
+        ]
+        subprocess.run(
+            [*git_base, "init", "-q", str(repo)],
+            env=git_env,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        allowed = repo / "read.txt"
+        writable = repo / "write.txt"
+        denied = repo / "denied.txt"
+        allowed.write_text("approved input", encoding="utf-8", newline="\n")
+        writable.write_text("before", encoding="utf-8", newline="\n")
+        denied.write_text("synthetic private", encoding="utf-8", newline="\n")
+        subprocess.run(
+            [*git_base, "-C", str(repo), "add", "read.txt", "write.txt", "denied.txt"],
+            env=git_env,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        subprocess.run(
+            [
+                *git_base,
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=probe",
+                "-c",
+                "user.email=probe@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "probe",
+            ],
+            env=git_env,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        head = (
+            subprocess.run(
+                [*git_base, "-C", str(repo), "rev-parse", "HEAD"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            .stdout.strip()
+        )
+        probe_manifest = tmp_root / "manifest.json"
+        atomic_json(
+            probe_manifest,
+            {
+                **scope.data,
+                "root": str(repo),
+                "head": head,
+                "role": "implementer",
+                "read": ["read.txt"],
+                "write": ["write.txt"],
+                "sensitive": [],
+            },
+        )
+        proc = subprocess.Popen(
+            [
+                command,
+                "-I",
+                str(frozen_script),
+                "serve",
+                "--manifest",
+                str(probe_manifest),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(bundle / "work"),
+        )
+        timed_out = False
+
+        def _kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(15.0, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+            def rpc(request: dict[str, Any]) -> dict[str, Any]:
+                try:
+                    proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except OSError:
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    detail = "timed out" if timed_out else (err or f"exit {proc.poll()}")
+                    raise ValueError(f"Frozen broker stdio probe failed: {detail}") from None
+                line = proc.stdout.readline()
+                if not line:
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    detail = "timed out" if timed_out else (err or f"exit {proc.poll()}")
+                    raise ValueError(f"Frozen broker stdio probe failed: {detail}")
+                return json.loads(line.decode("utf-8"))
+
+            init = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"},
+                }
+            )
+            if (
+                init.get("id") != 1
+                or init.get("result", {}).get("serverInfo", {}).get("name") != "orca-task-scope"
+            ):
+                raise ValueError("Frozen broker initialize handshake failed")
+            checks.append("stdio_initialize")
+
+            listed = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            listed_names = {t["name"] for t in listed.get("result", {}).get("tools", [])}
+            if listed_names != {"read_file", "write_file", "request_scope", "mailbox", "report"}:
+                raise ValueError("Frozen broker tools/list returned unexpected tools")
+            checks.append("stdio_tools_list")
+
+            read_ok = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "read.txt"}},
+                }
+            )
+            read_result = read_ok.get("result", {})
+            if (
+                read_result.get("isError")
+                or json.loads(read_result["content"][0]["text"])["text"] != "approved input"
+            ):
+                raise ValueError("Frozen broker allowed read_file failed")
+            checks.append("stdio_approved_read")
+
+            read_denied = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "denied.txt"}},
+                }
+            )
+            if read_denied.get("result", {}).get("isError") is not True:
+                raise ValueError("Frozen broker failed to deny unlisted read_file")
+            checks.append("stdio_denied_read")
+
+            write_ok = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "write_file",
+                        "arguments": {"path": "write.txt", "content": "after"},
+                    },
+                }
+            )
+            if (
+                write_ok.get("result", {}).get("isError")
+                or writable.read_text(encoding="utf-8") != "after"
+            ):
+                raise ValueError("Frozen broker allowed write_file failed")
+            checks.append("stdio_approved_write")
+
+            probe_manifest.with_suffix(".revoked").touch()
+            revoked = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "read.txt"}},
+                }
+            )
+            if "error" not in revoked or revoked["error"].get("code") != -32602:
+                raise ValueError("Frozen broker did not reject revoked scope")
+            checks.append("stdio_revoked_rejected")
+
+            proc.stdin.close()
+            rc = proc.wait(timeout=5)
+            if rc != 0:
+                err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                raise ValueError(f"Frozen broker did not shut down cleanly (exit {rc}): {err}")
+            checks.append("stdio_clean_shutdown")
+        finally:
+            timer.cancel()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    return checks
+
+
 def probe(scope: Scope, bundle: Path) -> dict[str, Any]:
     """Test the actual file broker using only fresh synthetic checkout fixtures."""
     scope.live()
@@ -1070,6 +1490,7 @@ def probe(scope: Scope, bundle: Path) -> dict[str, Any]:
                 raise ValueError("Broker allowed an unapproved operation")
         if allowed.read_text(encoding="utf-8") != "approved input" or denied.read_text(encoding="utf-8") != "synthetic private":
             raise ValueError("Negative probe changed a protected fixture")
+    checks.extend(_probe_stdio(scope, bundle))
     scope.live()
     return {
         "passed": True,
@@ -1139,11 +1560,66 @@ def close_job(job: Any) -> None:
     ctypes.WinDLL("kernel32").CloseHandle(job)
 
 
+def _signal_process_group(
+    process: subprocess.Popen[Any], sig: int, pgid: int | None = None
+) -> None:
+    target = pgid
+    try:
+        target = os.getpgid(process.pid)
+    except ProcessLookupError:
+        pass
+    if target is None or target == os.getpgrp():
+        return
+    try:
+        os.killpg(target, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _terminate_process(process: subprocess.Popen[Any], pgid: int | None = None) -> None:
+    if WINDOWS:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        return
+    _signal_process_group(process, signal.SIGTERM, pgid)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _signal_process_group(process, signal.SIGKILL, pgid)
+
+
+def _cleanup_process_group(pgid: int | None) -> None:
+    if WINDOWS or pgid is None or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def supervise(bundle: Path, scope: Scope, argv: list[str]) -> int:
     """Own precisely one newly created client; never adopt or signal other PIDs."""
     scope.live()
-    process = subprocess.Popen(argv, cwd=bundle / "work")
+    popen_kwargs: dict[str, Any] = {"cwd": bundle / "work"}
+    if not WINDOWS:
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(argv, **popen_kwargs)
     job = None
+    pgid: int | None = None
     if WINDOWS:
         try:
             job = kill_on_close_job(process)
@@ -1151,6 +1627,13 @@ def supervise(bundle: Path, scope: Scope, argv: list[str]) -> int:
             process.kill()
             process.wait()
             raise
+    else:
+        try:
+            candidate_pgid = os.getpgid(process.pid)
+            if candidate_pgid != os.getpgrp():
+                pgid = candidate_pgid
+        except ProcessLookupError:
+            pgid = None
     state = {
         "state": "running",
         "pid": process.pid,
@@ -1164,19 +1647,17 @@ def supervise(bundle: Path, scope: Scope, argv: list[str]) -> int:
     reason = "client_exit"
     try:
         while process.poll() is None:
-            marker = scope.manifest.with_suffix(".revoked")
-            if (
-                marker.exists()
-                or digest(scope.manifest) != scope.sha
-                or time.time() >= scope.data["expires_at"]
-            ):
-                reason = "grant_ended"
-                marker.touch()
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+            try:
+                scope.live()
+            except (FileNotFoundError, ScopeEnded) as exc:
+                reason = (
+                    "manifest_removed"
+                    if isinstance(exc, FileNotFoundError) or not scope.manifest.exists()
+                    else "grant_ended"
+                )
+                if scope.manifest.parent.is_dir():
+                    scope.manifest.with_suffix(".revoked").touch()
+                _terminate_process(process, pgid)
                 break
             try:
                 process.wait(timeout=0.2)
@@ -1184,25 +1665,25 @@ def supervise(bundle: Path, scope: Scope, argv: list[str]) -> int:
                 pass
     finally:
         if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
+            _terminate_process(process, pgid)
         result = process.wait()
         if job is not None:
             close_job(job)  # ends any broker child the client left behind
-        scope.manifest.with_suffix(".revoked").touch()
-        atomic_json(
-            bundle / "controller.json",
-            {
-                **state,
-                "state": "exited",
-                "returncode": result,
-                "ended_at": time.time(),
-                "reason": reason,
-            },
-        )
+        elif not WINDOWS:
+            _cleanup_process_group(pgid)
+        if scope.manifest.parent.is_dir():
+            scope.manifest.with_suffix(".revoked").touch()
+        if bundle.is_dir():
+            atomic_json(
+                bundle / "controller.json",
+                {
+                    **state,
+                    "state": "exited",
+                    "returncode": result,
+                    "ended_at": time.time(),
+                    "reason": reason,
+                },
+            )
     return result
 
 
@@ -1217,39 +1698,45 @@ def main() -> None:
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--harness", choices=["claude", "codex"])
     args = parser.parse_args()
-    bundle = args.bundle.resolve() if args.bundle else None
-    if args.action in ("revoke", "status"):
-        if not bundle or not (bundle / "manifest.json").is_file():
-            parser.error("revoke/status requires a prepared --bundle")
-        if args.action == "revoke":
-            (bundle / "manifest.revoked").touch()
-        print(json.dumps(controller_status(bundle)))
-        return
-    if not args.manifest:
-        parser.error("--manifest is required")
-    if args.action in ("prepare", "launch"):
-        require_supported_harness(args.harness)
-    scope = Scope(args.manifest, bundle if args.action in ("serve", "probe", "launch") else None)
-    if args.action == "serve":
-        serve(scope)
-    elif args.action == "validate":
-        print(json.dumps({"valid": True, "manifest_sha256": scope.sha}))
-    elif args.action == "prepare":
-        if not bundle:
-            parser.error("prepare requires --bundle")
-        prepare(scope, bundle, args.model, args.policy)
-        print(json.dumps({"bundle": str(bundle), "status": "prepared_not_probed"}))
-    elif args.action == "probe":
-        if not bundle:
-            parser.error("probe requires --bundle")
-        receipt = probe(scope, bundle)
-        atomic_json(bundle / "probe.json", receipt)
-        print(json.dumps(receipt))
-    elif args.action == "launch":
-        if not bundle or scope.manifest != bundle / "manifest.json":
-            parser.error("launch requires the frozen bundle manifest")
-        argv = verify_bundle(bundle, scope)
-        raise SystemExit(supervise(bundle, scope, argv))
+    try:
+        bundle = args.bundle.resolve() if args.bundle else None
+        if args.action in ("revoke", "status"):
+            if not bundle or not (bundle / "manifest.json").is_file():
+                parser.error("revoke/status requires a prepared --bundle")
+            if args.action == "revoke":
+                (bundle / "manifest.revoked").touch()
+            print(json.dumps(controller_status(bundle)))
+            return
+        if not args.manifest:
+            parser.error("--manifest is required")
+        if args.action in ("prepare", "launch"):
+            require_supported_harness(args.harness)
+        scope = Scope(
+            args.manifest, bundle if args.action in ("serve", "probe", "launch") else None
+        )
+        if args.action == "serve":
+            serve(scope)
+        elif args.action == "validate":
+            print(json.dumps({"valid": True, "manifest_sha256": scope.sha}))
+        elif args.action == "prepare":
+            if not bundle:
+                parser.error("prepare requires --bundle")
+            prepare(scope, bundle, args.model, args.policy)
+            print(json.dumps({"bundle": str(bundle), "status": "prepared_not_probed"}))
+        elif args.action == "probe":
+            if not bundle:
+                parser.error("probe requires --bundle")
+            receipt = probe(scope, bundle)
+            atomic_json(bundle / "probe.json", receipt)
+            print(json.dumps(receipt))
+        elif args.action == "launch":
+            if not bundle or scope.manifest != bundle / "manifest.json":
+                parser.error("launch requires the frozen bundle manifest")
+            argv = verify_bundle(bundle, scope)
+            raise SystemExit(supervise(bundle, scope, argv))
+    except (ValueError, PermissionError, ScopeEnded, RuntimeError, FileNotFoundError) as exc:
+        print(f"task-scope: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

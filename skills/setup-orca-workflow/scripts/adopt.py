@@ -5,14 +5,92 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+WINDOWS = os.name == "nt"
+BATCH_SUFFIXES = (".cmd", ".bat")
+_BATCH_CANDIDATE_SUFFIXES = (
+    ".cmd",
+    ".bat",
+    ".CMD",
+    ".BAT",
+    ".cmd.",
+    ".bat.",
+    ".cmd ",
+    ".bat ",
+)
+_REAL_WHICH = shutil.which
+
+
+def reject_batch_launcher(executable: str, name: str = "orca") -> str:
+    """Refuse Windows .cmd/.bat launchers, including trailing-dot/space variants."""
+    if WINDOWS:
+        cleaned = PureWindowsPath(executable).name.rstrip(". ").casefold()
+        if cleaned.endswith(BATCH_SUFFIXES):
+            raise ValueError(
+                f"{executable} is a batch launcher; install or put native {name}.exe first on PATH"
+            )
+    return executable
+
+
+def find_executable(name: str, *, reject_batch: bool = False) -> str | None:
+    """Resolve an executable from absolute PATH entries without searching CWD."""
+    if shutil.which is not _REAL_WHICH:
+        found = shutil.which(name)
+        if not found:
+            return None
+        if WINDOWS:
+            if reject_batch:
+                reject_batch_launcher(found, name)
+            if not (PureWindowsPath(found).is_absolute() or found.startswith("/")):
+                raise ValueError(
+                    f"{found} is not a native {name}.exe; put an absolute path first on PATH"
+                )
+        return found
+    suffixes = (".exe",) if WINDOWS else ("",)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip('"')
+        if not cleaned:
+            continue
+        folder = Path(cleaned)
+        if not folder.is_absolute():
+            continue
+        for suffix in suffixes:
+            candidate = folder / (name + suffix)
+            try:
+                if not candidate.is_file():
+                    continue
+                if not WINDOWS and not os.access(candidate, os.X_OK):
+                    continue
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if WINDOWS and reject_batch:
+                reject_batch_launcher(str(resolved), name)
+            return str(resolved)
+        if WINDOWS and reject_batch:
+            for batch_suffix in _BATCH_CANDIDATE_SUFFIXES:
+                candidate = folder / (name + batch_suffix)
+                try:
+                    if not candidate.is_file():
+                        continue
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                reject_batch_launcher(str(resolved), name)
+    return None
+
+
+def orca_executable() -> str | None:
+    return find_executable("orca", reject_batch=True)
 
 
 def prerequisites(check_runtime: bool = False) -> dict:
-    executable = shutil.which("orca")
+    executable = orca_executable()
     runtime = "not_checked" if executable else "not_installed"
     app_running = None
     if executable and check_runtime:
@@ -127,7 +205,7 @@ def bootstrap(apply: bool = False) -> dict:
             return finish(
                 "Orca is already installed. Register its CLI in Settings > General > Orca CLI, then recheck."
             )
-        brew = shutil.which("brew") if sys.platform == "darwin" else None
+        brew = find_executable("brew") if sys.platform == "darwin" else None
         if not brew:
             return finish(
                 "Use the official Orca installer for this platform: https://www.onorca.dev/docs/install . The agent can run the appropriate installer within the requested setup; user interaction may be required."
@@ -149,7 +227,12 @@ def bootstrap(apply: bool = False) -> dict:
     if state["ready_for_orca_tasks"]:
         return finish()
     if state["orca"]["app_running"] is False or installed_now:
-        executable = shutil.which("orca")
+        executable = orca_executable()
+        if not executable:
+            report["prerequisites"] = prerequisites(True)
+            return finish(
+                "Orca CLI is not available on PATH. Check CLI registration and recheck before retrying."
+            )
         if not perform([executable, "open", "--json"], 60):
             report["prerequisites"] = prerequisites(True)
             return finish(
