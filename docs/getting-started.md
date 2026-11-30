@@ -2,7 +2,7 @@
 
 Start with a small change in a project you already know. Pick something you can recognize when it works, such as adding a weekly total to a habit tracker.
 
-For a catalog of all 6 skills, see [skills.md](skills.md). For the exact 27-file layout and CLI commands added to your repo, see [installed-files.md](installed-files.md).
+For a catalog of all 6 skills, see [skills.md](skills.md). For the exact 27-file layout (or 3-path `--minimal` mode) and all 18 CLI commands, see [installed-files.md](installed-files.md).
 
 ## 1. Set up the workflow once
 
@@ -16,7 +16,7 @@ and show me what you verified.
 
 Your assistant checks what is installed, prepares the project instructions, and helps configure the checks your project needs. It may ask you to sign in or approve a system permission. Ask it to show you the proposed files, the checks it actually ran, and anything still missing. Review the setup changes and commit them before starting a task.
 
-For the full workflow, Claude Code or Codex can coordinate. Claude Code is required to edit the files, and the standard project checks run in Docker. If setup stops, use the [setup reference](setup-reference.md) or check [which tools are supported](compatibility.md).
+For the full workflow, Claude Code or Codex can coordinate (with Antigravity available as an experimental opt-in planner). Sandboxed implementation (`sandbox-worker`) supports Claude Code or Codex, the opt-in file-only broker uses Claude Code, independent review supports Claude Code, Codex, or Gemini CLI, and isolated project checks run in Docker (with `stdlib`, `python-deps`, and `node` presets). If setup stops, use the [setup reference](setup-reference.md) or check [which tools are supported](compatibility.md).
 
 If you prefer a terminal, `uvx orca-agent-workflow@0.2.1 init` previews the setup files. Follow the [manual setup steps](setup-reference.md#manual-setup-or-automation) to finish.
 

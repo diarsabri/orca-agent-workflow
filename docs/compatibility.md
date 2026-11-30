@@ -14,7 +14,7 @@ The original workflow was exercised in an internal macOS pilot. This public kit 
 | **Sandboxed native worker** | Supported (`sandbox-worker`) | Runs Claude or Codex in a credential-scrubbed worktree or Docker sandbox with local test/lint feedback, followed by base-trusted `gate` + fresh review. |
 | **Codex implementer** | Disabled | Requires separately verified native capability confinement; do not enable by flipping a flag. |
 | **OpenCode** | Setup, shared instructions, and optional `--opencode` command adapters | Confined worker dispatch is not qualified. |
-| **Docker gate runner** | Local Docker with pinned Linux image (Python 3.11 stdlib + Git + `make`) | Add and review a project-specific Dockerfile and `gates.inputs` for real app dependencies (Node, Lua, Python deps, etc.). |
+| **Docker gate runner** | Local Docker with pinned Linux presets (`stdlib`, `python-deps`, `node`) | Use a built-in preset or add and review a project-specific Dockerfile and `gates.inputs` for custom runtimes (e.g., Lua, Rust, system libs). |
 | **Apple / Xcode host checks** | Supported on macOS (`native-check`) | Clean committed checkout, reviewed build phases, explicit simulator ID, and any `--requires` local artifacts. |
 | **Windows native host** | Supported: broker, gates, adoption, and launcher (tested in CI) | Docker Desktop for gates and native `orca.exe` on PATH. Codex review qualification is macOS/Linux-only. |
 | **Runtime** | `orca-agent-workflow` (Python 3.11+, stdlib only) | [uv](https://docs.astral.sh/uv/) for `uvx`, or `init --vendor` to commit a copy in `.agents/runtime/`. |
@@ -49,7 +49,7 @@ Setup and the manual handoff are in the [setup reference](setup-reference.md).
 
 ### Setup skill & Orca bootstrap
 - `setup-orca-workflow` is distributed as a standalone skill via Skills CLI (`npx skills add ... --copy`) or read from a temporary checkout without Node/npm. The other **five** skills (`start-task`, `spec-and-delegate`, `review-pr`, `project-handoff`, `session-recover`) live inside each adopted repository.
-- Use `--copy` with the Skills CLI because Docker gate snapshots reject symlinks.
+- Use `--copy` with the Skills CLI because Docker gate snapshots reject escaping symlinks.
 - `adopt.py bootstrap --apply` automates missing Orca installation on macOS with Homebrew and starts a stopped runtime via `orca open --json`. Other platforms use Orca's native installers with agent guidance. Existing installations and running runtimes are preserved; OS permissions, first-launch dialogs, and account sign-in remain manual.
 
 See [security.md](security.md) and [validation.md](validation.md) for threat-model boundaries and test coverage.

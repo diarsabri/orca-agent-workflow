@@ -1,6 +1,6 @@
 # Installed files & CLI reference
 
-Running `uvx orca-agent-workflow@0.2.1 init --target ./my-project --apply` installs **27 files** into the target repository by default.
+Running `uvx orca-agent-workflow@0.2.1 init --target ./my-project --apply` installs **27 files** into the target repository by default. Pass `--minimal` to install only **3 paths** (`.agents/workflow.json`, `AGENTS.md`, `.gitignore`) when using per-user plugin/skill installs (`.claude-plugin/` or `.codex-plugin/`).
 
 No runtime Python code is copied into your repo unless you pass `--vendor`, and `init` **never** writes into `README.md`, `LICENSE`, `docs/`, `tests/`, `specs/`, or `scripts/`.
 
