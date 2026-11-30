@@ -4,7 +4,7 @@
 import sys
 from pathlib import Path
 
-from orca_agent_workflow import __version__, review_gate, task_scope
+from orca_agent_workflow import __version__, providers, task_scope
 
 
 def _read_text(path: Path) -> str | None:
@@ -42,22 +42,37 @@ def check(root: Path) -> list[str]:
                 if not isinstance(profile, dict):
                     problems.append(f"Invalid {role} profile: expected an object")
                     continue
-                if (
-                    profile.get("enabled") is True
-                    and profile.get("agent") == "antigravity"
-                    and role != "planner"
-                ):
-                    problems.append(f"Antigravity supports planning only and cannot be an enabled {role}")
+                if profile.get("enabled") is not True:
+                    if (
+                        role == "implementer"
+                        and profile.get("agent") != "claude"
+                        and profile.get("enabled")
+                    ):
+                        problems.append(
+                            "Only the qualified Claude file-only implementer is supported"
+                        )
                     continue
-                if profile.get("enabled") is True and not review_gate.exact_model(
-                    profile.get("agent"), profile.get("model"), role=role
-                ):
+                agent = profile.get("agent")
+                model = profile.get("model")
+                adapter = providers.get_provider(agent)
+                if adapter is not None and not adapter.supports_role(role):
+                    if adapter.name == "antigravity":
+                        problems.append(
+                            f"Antigravity supports planning only and cannot be an enabled {role}"
+                        )
+                        continue
+                    if role == "implementer":
+                        if not adapter.supports_model(model):
+                            problems.append(f"Enabled {role} requires an exact model ID")
+                        problems.append(
+                            "Only the qualified Claude file-only implementer is supported"
+                        )
+                        continue
+                    problems.append(f"Provider {adapter.name!r} does not support role {role!r}")
+                    continue
+                if not providers.exact_model(agent, model, role=role):
                     problems.append(f"Enabled {role} requires an exact model ID")
-                if (
-                    role == "implementer"
-                    and profile.get("agent") != "claude"
-                    and profile.get("enabled")
-                ):
+                if role == "implementer" and adapter is None:
                     problems.append("Only the qualified Claude file-only implementer is supported")
         skills = (
             "start-task",

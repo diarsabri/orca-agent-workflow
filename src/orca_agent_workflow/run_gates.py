@@ -18,7 +18,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from orca_agent_workflow import task_scope
+from orca_agent_workflow import policy, task_scope
 
 DOCKER = "docker"  # an absolute path on Windows; see main()
 GATE_HOME = posixpath.join("/home", "gate")
@@ -62,42 +62,157 @@ def git(root: Path, *args: str) -> bytes:
     return task_scope.git_bytes(root, *args)
 
 
-DEFAULT_DOCKERFILE = Path(__file__).resolve().parent / "gate.Dockerfile"
+PACKAGE_DIR = Path(__file__).resolve().parent
+DEFAULT_DOCKERFILE = PACKAGE_DIR / "gate.Dockerfile"
+PRESET_DOCKERFILES: dict[str, Path] = {
+    "stdlib": DEFAULT_DOCKERFILE,
+    "python-deps": PACKAGE_DIR / "gate-python-deps.Dockerfile",
+    "node": PACKAGE_DIR / "gate-node.Dockerfile",
+}
+PRESET_OPTIONAL_INPUTS: dict[str, tuple[str, ...]] = {
+    "stdlib": (),
+    "python-deps": ("requirements.txt", "pyproject.toml"),
+    "node": ("package.json", "package-lock.json"),
+}
 
 
-def default_dockerfile(root: Path, commit: str) -> bytes:
-    """The runtime's own image: from the trusted ref when the runtime is in the checkout
-    (the kit's source or a vendored copy), so a branch cannot supply its own image."""
-    packaged = DEFAULT_DOCKERFILE.resolve()
+def _try_git_show(root: Path, commit: str, relative_path: str) -> bytes | None:
+    try:
+        return git(root, "show", f"{commit}:{relative_path}")
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _read_committed_file(root: Path, commit: str, relative_path: str, ref: str) -> bytes:
+    try:
+        return git(root, "show", f"{commit}:{relative_path}")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            f"Gate build input {relative_path!r} was not found at trusted ref {ref!r} ({commit[:12]})"
+        ) from exc
+
+
+def preset_dockerfile_path(preset: str) -> Path:
+    if preset == "stdlib":
+        return DEFAULT_DOCKERFILE
+    if preset not in PRESET_DOCKERFILES:
+        raise ValueError(
+            f"Unknown gate preset {preset!r}; choose from {', '.join(PRESET_DOCKERFILES)}"
+        )
+    return PRESET_DOCKERFILES[preset]
+
+
+def preset_dockerfile(root: Path, commit: str, preset: str = "stdlib") -> bytes:
+    """Read a built-in preset Dockerfile: from the trusted ref when the runtime is in the
+    checkout (the kit's source or a vendored copy), so a branch cannot supply its own image."""
+    packaged = preset_dockerfile_path(preset).resolve()
     if packaged.is_relative_to(root.resolve()):
         relative = packaged.relative_to(root.resolve()).as_posix()
         return git(root, "show", f"{commit}:{relative}")
     return packaged.read_bytes()
 
 
-def trusted_config(root: Path, ref: str) -> tuple[dict, dict[str, bytes]]:
+def default_dockerfile(root: Path, commit: str) -> bytes:
+    """The runtime's own image: from the trusted ref when the runtime is in the checkout
+    (the kit's source or a vendored copy), so a branch cannot supply its own image."""
+    return preset_dockerfile(root, commit, "stdlib")
+
+
+def trusted_config(
+    root: Path,
+    ref: str,
+    *,
+    preset: str | None = None,
+    dockerfile: str | None = None,
+    inputs: list[str] | tuple[str, ...] | None = None,
+) -> tuple[dict, dict[str, bytes]]:
+    if preset is not None and dockerfile is not None:
+        raise ValueError("Cannot combine --preset and --dockerfile")
+    if preset is not None and preset not in PRESET_DOCKERFILES:
+        raise ValueError(
+            f"Unknown gate preset {preset!r}; choose from {', '.join(PRESET_DOCKERFILES)}"
+        )
     # Freeze ref to a full commit before reading config, Dockerfile or inputs.
-    commit = git(root, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
-    _, workflow = task_scope.base_config(root, commit)
-    config = dict(workflow.get("gates") or {})
-    inputs = config.get("inputs", [])
-    if not isinstance(inputs, list):
-        raise ValueError("Unsupported gate configuration")
-    files: dict[str, bytes] = {}
-    if config.get("dockerfile") is None:
-        # The pinned runtime's standard-library image; a project names its own to change it.
-        if "Dockerfile" in inputs:
-            raise ValueError("Name the project's Dockerfile in gates.dockerfile")
-        config["dockerfile"] = "Dockerfile"
-        files["Dockerfile"] = default_dockerfile(root, commit)
-        paths = list(inputs)
-    else:
-        paths = [config["dockerfile"], *inputs]
-    if len(paths) != len(set(paths)):
+    try:
+        commit = git(root, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            f"Could not resolve trusted ref {ref!r} to a commit; pass --base <branch-or-sha> "
+            "(for example: --base main or --base HEAD)"
+        ) from exc
+    base = policy.try_base_config(
+        root, commit, reader=lambda r, c, p: git(r, "show", f"{c}:{p}")
+    )
+    workflow = base[1] if base is not None else None
+    config = dict((workflow.get("gates") or {}) if workflow is not None else {})
+    if workflow is not None:
+        project = workflow.get("project")
+        project_checks = project.get("checks") if isinstance(project, dict) else None
+        if project_checks is not None:
+            if not isinstance(project_checks, list) or any(
+                not isinstance(c, str) or not c.strip() for c in project_checks
+            ):
+                raise ValueError("project.checks must be a list of non-empty commands")
+            if project_checks:
+                config["checks"] = list(project_checks)
+
+    cli_inputs = list(inputs) if inputs is not None else []
+    if len(cli_inputs) != len(set(cli_inputs)):
         raise ValueError("Gate build inputs must be unique")
-    for path in paths:
+    for path in cli_inputs:
         task_scope.relative(path)
-        files[path] = git(root, "show", commit + ":" + path)
+
+    files: dict[str, bytes] = {}
+    if dockerfile is not None:
+        task_scope.relative(dockerfile)
+        paths = [dockerfile, *cli_inputs]
+        if len(paths) != len(set(paths)):
+            raise ValueError("Gate build inputs must be unique")
+        for path in paths:
+            files[path] = _read_committed_file(root, commit, path, ref)
+        config["dockerfile"] = dockerfile
+        config["inputs"] = list(cli_inputs)
+    elif preset is not None or workflow is None:
+        selected_preset = preset if preset is not None else "stdlib"
+        if "Dockerfile" in cli_inputs:
+            raise ValueError("Use --dockerfile instead of passing Dockerfile as --input")
+        config["dockerfile"] = "Dockerfile"
+        files["Dockerfile"] = preset_dockerfile(root, commit, selected_preset)
+        effective_inputs: list[str] = []
+        cli_input_set = set(cli_inputs)
+        for optional_path in PRESET_OPTIONAL_INPUTS[selected_preset]:
+            if optional_path in cli_input_set:
+                continue
+            data = _try_git_show(root, commit, optional_path)
+            if data is not None:
+                effective_inputs.append(optional_path)
+                files[optional_path] = data
+        for path in cli_inputs:
+            effective_inputs.append(path)
+            files[path] = _read_committed_file(root, commit, path, ref)
+        config["inputs"] = effective_inputs
+    else:
+        cfg_inputs = config.get("inputs", [])
+        if not isinstance(cfg_inputs, list):
+            raise ValueError("Unsupported gate configuration")
+        combined_inputs = [*cfg_inputs, *cli_inputs]
+        if cli_inputs:
+            config["inputs"] = combined_inputs
+        if config.get("dockerfile") is None:
+            # The pinned runtime's standard-library image; a project names its own to change it.
+            if "Dockerfile" in combined_inputs:
+                raise ValueError("Name the project's Dockerfile in gates.dockerfile")
+            config["dockerfile"] = "Dockerfile"
+            files["Dockerfile"] = default_dockerfile(root, commit)
+            paths = list(combined_inputs)
+        else:
+            paths = [config["dockerfile"], *combined_inputs]
+        if len(paths) != len(set(paths)):
+            raise ValueError("Gate build inputs must be unique")
+        for path in paths:
+            task_scope.relative(path)
+            files[path] = _read_committed_file(root, commit, path, ref)
+
     timeout = config.get("timeout_seconds", 900)
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValueError("Gate timeout must be an integer from 1 to 3600 seconds")
@@ -125,7 +240,8 @@ def default_ref(root: Path) -> str:
         ref = git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").decode().strip()
     except subprocess.CalledProcessError as exc:
         raise ValueError(
-            "Could not find origin's default branch; pass --ref with the reviewed branch"
+            "Could not find origin's default branch; pass --ref or --base with the reviewed "
+            "branch or commit (for example: --base main or --base HEAD)"
         ) from exc
     return ref
 
@@ -368,8 +484,41 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--ref",
+        "--base",
+        dest="ref",
         default=os.environ.get("GATE_DEPS_REF"),
-        help="Reviewed ref for gate build inputs (default: origin's default branch)",
+        help="Reviewed ref/base for gate build inputs (default: origin's default branch)",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(PRESET_DOCKERFILES),
+        default=None,
+        help=(
+            "Built-in gate image preset (default: stdlib when standalone without "
+            ".agents/workflow.json)"
+        ),
+    )
+    parser.add_argument(
+        "--dockerfile",
+        default=None,
+        metavar="PATH",
+        help="Repo-relative Dockerfile path read strictly from --base/--ref",
+    )
+    parser.add_argument(
+        "--input",
+        dest="inputs",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional repo-relative build input read strictly from --base/--ref (repeatable)",
+    )
+    parser.add_argument(
+        "--cmd",
+        dest="cmd_commands",
+        action="append",
+        default=[],
+        metavar="COMMAND",
+        help="Check command to run inside the isolated gate container (repeatable)",
     )
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("commands", nargs="*")
@@ -390,7 +539,25 @@ def main() -> int:
         elif not shutil.which("docker"):
             raise ValueError("docker was not found on PATH; install and start Docker Desktop")
         ensure_local_docker()
-        config, files = trusted_config(root, args.ref or default_ref(root))
+        ref = args.ref or default_ref(root)
+        extra_kwargs: dict[str, object] = {}
+        if args.preset is not None:
+            extra_kwargs["preset"] = args.preset
+        if args.dockerfile is not None:
+            extra_kwargs["dockerfile"] = args.dockerfile
+        if args.inputs:
+            extra_kwargs["inputs"] = list(args.inputs)
+        config, files = trusted_config(root, ref, **extra_kwargs)
+        commands = [*args.cmd_commands, *args.commands]
+        if not commands and not args.self_test:
+            commands = list(config.get("checks") or [])
+        if any(not command.strip() for command in commands):
+            raise ValueError("Gate check commands must be non-empty")
+        if not commands and not args.self_test:
+            raise ValueError(
+                'Provide at least one check or --self-test (pass --cmd "<command>", '
+                "positional commands, or configure project.checks in .agents/workflow.json)"
+            )
         tag = image_tag(config, files)
         if subprocess.run(
             [DOCKER, "image", "inspect", tag],
@@ -428,9 +595,7 @@ def main() -> int:
             for command in tests:
                 run_gate(tag, snapshot, command, config)
             print("Gate self-test: PASS", flush=True)
-        if not args.commands and not args.self_test:
-            raise ValueError("Provide at least one check or --self-test")
-        for command in args.commands:
+        for command in commands:
             print("Gate:", command, flush=True)
             run_gate(tag, snapshot, command, config)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

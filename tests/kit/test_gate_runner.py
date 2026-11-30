@@ -723,6 +723,338 @@ class GateRunnerTests(unittest.TestCase):
             self.assertIn("Gate exited 2: false", stderr.getvalue())
             self.assertEqual(len(cleanup_calls), 1)
 
+    def _init_git_repo(self, committed_files: dict[str, str | bytes]) -> tuple[Path, str]:
+        """Create a real temporary Git repository with one commit and zero remote/config."""
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        root = Path(tempdir.name).resolve()
+        git_bin = runner.task_scope.git_executable()
+
+        def run_git(*args: str) -> str:
+            proc = subprocess.run(
+                [git_bin, "-C", str(root), *args],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        run_git("init", "-b", "main")
+        run_git("config", "user.name", "Gate Tester")
+        run_git("config", "user.email", "gate@example.invalid")
+        run_git("config", "commit.gpgsign", "false")
+        run_git("config", "core.autocrlf", "false")
+        for rel, content in committed_files.items():
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                dest.write_bytes(content)
+            else:
+                dest.write_text(content, encoding="utf-8", newline="\n")
+        run_git("add", "-A")
+        run_git("commit", "-m", "initial")
+        sha = run_git("rev-parse", "HEAD")
+        return root, sha
+
+    def _run_main_in_repo(self, root: Path, argv: list[str], *, inspect_rc: int = 1):
+        """Invoke runner.main() inside a real Git checkout with mocked Docker."""
+        self.addCleanup(setattr, runner, "DOCKER", runner.DOCKER)
+        previous_cwd = os.getcwd()
+        self.addCleanup(os.chdir, previous_cwd)
+        docker_calls = []
+        build_context: dict[str, bytes] = {}
+        real_run = subprocess.run
+        real_host_exec = runner.task_scope.host_executable
+        fake_docker = "docker.exe" if runner.task_scope.WINDOWS else "docker"
+
+        def fake_host_executable(name, *args, **kwargs):
+            if name == "docker":
+                return fake_docker
+            return real_host_exec(name, *args, **kwargs)
+
+        def fake_docker_run(cmd, **kwargs):
+            if not cmd or cmd[0] != runner.DOCKER:
+                return real_run(cmd, **kwargs)
+            docker_calls.append((cmd, kwargs))
+            if cmd[1:3] == ["image", "inspect"]:
+                return subprocess.CompletedProcess(cmd, inspect_rc)
+            if cmd[1] == "build":
+                context_dir = Path(cmd[-1])
+                for file_path in sorted(context_dir.rglob("*")):
+                    if file_path.is_file():
+                        rel = file_path.relative_to(context_dir).as_posix()
+                        build_context[rel] = file_path.read_bytes()
+                return subprocess.CompletedProcess(cmd, 0)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        os.chdir(root)
+        env = {k: v for k, v in os.environ.items() if k != "GATE_DEPS_REF"}
+        exit_code = 0
+        with (
+            patch.dict(runner.os.environ, env, clear=True),
+            patch.object(sys, "argv", ["orca-agent-workflow gate", *argv]),
+            patch.object(runner.task_scope, "host_executable", side_effect=fake_host_executable),
+            patch.object(runner.shutil, "which", return_value="/usr/bin/docker"),
+            patch.object(runner, "ensure_local_docker"),
+            patch.object(runner.subprocess, "run", side_effect=fake_docker_run),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                exit_code = runner.main()
+            except SystemExit as exc:
+                exit_code = exc.code if isinstance(exc.code, int) else 1
+        return exit_code, stdout.getvalue(), stderr.getvalue(), docker_calls, build_context
+
+    def test_standalone_gate_runs_on_plain_git_repo_without_agents_dir(self):
+        root, base_sha = self._init_git_repo({"app.py": "VALUE = 1\n"})
+        self.assertFalse((root / ".agents").exists())
+        # Working-tree edit should be tested inside the snapshot; .env must be excluded.
+        (root / "app.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
+        (root / ".env").write_text("SECRET_TOKEN=not-for-container\n", encoding="utf-8", newline="\n")
+
+        code, out, err, docker_calls, build_context = self._run_main_in_repo(
+            root,
+            [
+                "--base",
+                base_sha,
+                "--cmd",
+                "python3 -m unittest",
+                "--cmd",
+                "python3 -m py_compile app.py",
+            ],
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(build_context), {"Dockerfile"})
+        self.assertEqual(build_context["Dockerfile"], runner.DEFAULT_DOCKERFILE.read_bytes())
+
+        build_calls = [cmd for cmd, _ in docker_calls if cmd[1] == "build"]
+        run_calls = [(cmd, kw) for cmd, kw in docker_calls if cmd[1] == "run"]
+        rm_calls = [cmd for cmd, _ in docker_calls if cmd[1] == "rm"]
+        self.assertEqual(len(build_calls), 1)
+        self.assertEqual(len(run_calls), 2)
+        self.assertEqual(len(rm_calls), 2)
+        self.assertEqual(
+            [cmd[-1] for cmd, _ in run_calls],
+            ["python3 -m unittest", "python3 -m py_compile app.py"],
+        )
+        for cmd, kw in run_calls:
+            self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+            self.assertIn("--read-only", cmd)
+            self.assertEqual(cmd[cmd.index("--cap-drop") + 1], "ALL")
+            self.assertEqual(cmd[cmd.index("--security-opt") + 1], "no-new-privileges")
+            self.assertEqual(cmd[cmd.index("--user") + 1], "10001:10001")
+            self.assertFalse(set(cmd) & {"--mount", "-v", "--volume", "-e", "--env", "--env-file"})
+            with runner.tarfile.open(fileobj=io.BytesIO(kw["input"])) as archive:
+                self.assertEqual(archive.getnames(), ["app.py"])
+                self.assertEqual(archive.extractfile("app.py").read(), b"VALUE = 2\n")
+        self.assertIn("Gate: python3 -m unittest", out)
+        self.assertIn("Gate: python3 -m py_compile app.py", out)
+
+    def test_standalone_presets_pull_committed_inputs_and_ignore_working_tree(self):
+        # 1. stdlib preset ignores requirements.txt even when committed.
+        root_stdlib, sha_stdlib = self._init_git_repo(
+            {"requirements.txt": "pytest==8.2.0\n", "app.py": "print('ok')\n"}
+        )
+        config, files = runner.trusted_config(root_stdlib, sha_stdlib, preset="stdlib")
+        self.assertEqual(config["dockerfile"], "Dockerfile")
+        self.assertEqual(config["inputs"], [])
+        self.assertEqual(set(files), {"Dockerfile"})
+        self.assertEqual(files["Dockerfile"], runner.DEFAULT_DOCKERFILE.read_bytes())
+
+        # 2. python-deps preset pulls requirements.txt (and pyproject.toml if committed) strictly from <base>.
+        root_py, sha_py = self._init_git_repo(
+            {"requirements.txt": "pytest==8.2.0\n", "app.py": "print('ok')\n"}
+        )
+        # Tamper with working tree: edit requirements.txt and add an untracked pyproject.toml.
+        (root_py / "requirements.txt").write_text("evil-pkg==0.0.1\n", encoding="utf-8")
+        (root_py / "pyproject.toml").write_text('[project]\nname = "untracked"\n', encoding="utf-8")
+
+        code, _, err, _, build_context = self._run_main_in_repo(
+            root_py,
+            ["--base", sha_py, "--preset", "python-deps", "--cmd", "pytest -q"],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(build_context), {"Dockerfile", "requirements.txt"})
+        self.assertEqual(
+            build_context["Dockerfile"],
+            runner.PRESET_DOCKERFILES["python-deps"].read_bytes(),
+        )
+        self.assertEqual(build_context["requirements.txt"], b"pytest==8.2.0\n")
+        py_dockerfile_text = build_context["Dockerfile"].decode("utf-8")
+        self.assertIn(
+            "python:3.11-slim-bookworm@sha256:94a8fee35252d06ab75856f15f12c7bae67b10e8a6da93c7fded82b2610926cd",
+            py_dockerfile_text,
+        )
+        self.assertIn("10001", py_dockerfile_text)
+        self.assertIn("PIP_NO_INDEX=1", py_dockerfile_text)
+        self.assertIn("PYTHONSAFEPATH=1", py_dockerfile_text)
+        self.assertIn("USER gate", py_dockerfile_text)
+        self.assertIn("WORKDIR /work", py_dockerfile_text)
+
+        # 3. node preset pulls package.json and package-lock.json strictly from <base>.
+        committed_pkg = '{"name": "demo", "version": "1.0.0"}\n'
+        committed_lock = '{"name": "demo", "lockfileVersion": 3}\n'
+        root_node, sha_node = self._init_git_repo(
+            {
+                "package.json": committed_pkg,
+                "package-lock.json": committed_lock,
+                "index.js": "console.log('ok');\n",
+            }
+        )
+        # Tamper with working tree package files.
+        (root_node / "package.json").write_text('{"name": "poisoned"}\n', encoding="utf-8")
+        (root_node / "package-lock.json").write_text('{"lockfileVersion": 999}\n', encoding="utf-8")
+
+        code, _, err, _, node_context = self._run_main_in_repo(
+            root_node,
+            ["--base", sha_node, "--preset", "node", "--cmd", "npm test"],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(node_context), {"Dockerfile", "package.json", "package-lock.json"})
+        self.assertEqual(
+            node_context["Dockerfile"],
+            runner.PRESET_DOCKERFILES["node"].read_bytes(),
+        )
+        self.assertEqual(node_context["package.json"], committed_pkg.encode("utf-8"))
+        self.assertEqual(node_context["package-lock.json"], committed_lock.encode("utf-8"))
+        node_dockerfile_text = node_context["Dockerfile"].decode("utf-8")
+        self.assertIn("FROM node:22-bookworm-slim", node_dockerfile_text)
+        self.assertIn("10001", node_dockerfile_text)
+        self.assertIn("--ignore-scripts", node_dockerfile_text)
+        self.assertIn("NODE_PATH=/opt/deps/node_modules", node_dockerfile_text)
+        self.assertIn("NPM_CONFIG_OFFLINE=true", node_dockerfile_text)
+        self.assertIn("USER gate", node_dockerfile_text)
+        self.assertIn("WORKDIR /work", node_dockerfile_text)
+
+    def test_standalone_custom_dockerfile_and_inputs_read_strictly_from_base_commit(self):
+        trusted_df = "FROM python:3.11-slim-bookworm\nUSER 10001\nWORKDIR /work\n"
+        trusted_reqs = "ruff==0.6.0\n"
+        root, base_sha = self._init_git_repo(
+            {
+                "docker/ci.Dockerfile": trusted_df,
+                "deps/constraints.txt": trusted_reqs,
+                "app.py": "x = 1\n",
+            }
+        )
+        # Tamper with both files in working tree and add an untracked input file.
+        (root / "docker/ci.Dockerfile").write_text("FROM untrusted:latest\n", encoding="utf-8")
+        (root / "deps/constraints.txt").write_text("malicious==9.9.9\n", encoding="utf-8")
+        (root / "untracked.txt").write_text("not committed\n", encoding="utf-8")
+
+        code, _, err, docker_calls, build_context = self._run_main_in_repo(
+            root,
+            [
+                "--base",
+                base_sha,
+                "--dockerfile",
+                "docker/ci.Dockerfile",
+                "--input",
+                "deps/constraints.txt",
+                "--cmd",
+                "ruff check .",
+            ],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(build_context), {"docker/ci.Dockerfile", "deps/constraints.txt"})
+        self.assertEqual(build_context["docker/ci.Dockerfile"], trusted_df.encode("utf-8"))
+        self.assertEqual(build_context["deps/constraints.txt"], trusted_reqs.encode("utf-8"))
+        build_cmd = [cmd for cmd, _ in docker_calls if cmd[1] == "build"][0]
+        self.assertTrue(
+            Path(build_cmd[build_cmd.index("-f") + 1]).as_posix().endswith("docker/ci.Dockerfile")
+        )
+
+        # Combining --preset and --dockerfile is rejected.
+        with self.assertRaisesRegex(ValueError, "Cannot combine --preset and --dockerfile"):
+            runner.trusted_config(
+                root, base_sha, preset="python-deps", dockerfile="docker/ci.Dockerfile"
+            )
+
+        # Path traversal in --dockerfile or --input is rejected.
+        with self.assertRaises(ValueError):
+            runner.trusted_config(root, base_sha, dockerfile="../outside.Dockerfile")
+        with self.assertRaises(ValueError):
+            runner.trusted_config(
+                root, base_sha, dockerfile="docker/ci.Dockerfile", inputs=["../outside.txt"]
+            )
+
+        # Untracked working-tree input missing from <base> commit is rejected.
+        with self.assertRaisesRegex(ValueError, "was not found at trusted ref"):
+            runner.trusted_config(
+                root, base_sha, dockerfile="docker/ci.Dockerfile", inputs=["untracked.txt"]
+            )
+
+    def test_standalone_missing_commands_and_missing_origin_head_give_clear_errors(self):
+        root, base_sha = self._init_git_repo({"app.py": "print('ok')\n"})
+
+        # Standalone repo with no .agents/workflow.json and no --cmd / --self-test.
+        code, _, err, docker_calls, _ = self._run_main_in_repo(root, ["--base", base_sha])
+        self.assertEqual(code, 1)
+        self.assertIn("Provide at least one check or --self-test", err)
+        self.assertIn("--cmd", err)
+        self.assertEqual(docker_calls, [])
+
+        # Standalone repo with no origin/HEAD and no --base / --ref.
+        code, _, err, docker_calls, _ = self._run_main_in_repo(root, ["--cmd", "python3 -V"])
+        self.assertEqual(code, 1)
+        self.assertIn("--ref", err)
+        self.assertIn("--base main", err)
+        self.assertIn("--base HEAD", err)
+        self.assertEqual(docker_calls, [])
+
+        # Unresolvable --base ref gives a clear error.
+        code, _, err, docker_calls, _ = self._run_main_in_repo(
+            root, ["--base", "does-not-exist", "--cmd", "python3 -V"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Could not resolve trusted ref", err)
+        self.assertEqual(docker_calls, [])
+
+    def test_configured_repo_runs_project_checks_and_allows_cmd_and_preset_overrides(self):
+        workflow = committed(
+            {"dockerfile": None, "inputs": [], "memory": "1g", "timeout_seconds": 120},
+            project={
+                "name": "Configured",
+                "repository": "example/configured",
+                "checks": ["python3 -m unittest discover -s tests"],
+            },
+        )
+        root, base_sha = self._init_git_repo(
+            {
+                ".agents/workflow.json": workflow,
+                "requirements.txt": "pytest==8.3.0\n",
+                "app.py": "x = 1\n",
+            }
+        )
+
+        # Without --cmd, configured project.checks are executed.
+        code, _, err, docker_calls, build_context = self._run_main_in_repo(
+            root, ["--base", base_sha]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(build_context), {"Dockerfile"})
+        run_calls = [cmd for cmd, _ in docker_calls if cmd[1] == "run"]
+        self.assertEqual([cmd[-1] for cmd in run_calls], ["python3 -m unittest discover -s tests"])
+        self.assertEqual(run_calls[0][run_calls[0].index("--memory") + 1], "1g")
+
+        # Explicit --cmd overrides project.checks, and --preset overrides the image while keeping limits.
+        code, _, err, docker_calls, build_context = self._run_main_in_repo(
+            root,
+            ["--base", base_sha, "--preset", "python-deps", "--cmd", "pytest -k smoke"],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(build_context), {"Dockerfile", "requirements.txt"})
+        self.assertEqual(
+            build_context["Dockerfile"],
+            runner.PRESET_DOCKERFILES["python-deps"].read_bytes(),
+        )
+        run_calls = [cmd for cmd, _ in docker_calls if cmd[1] == "run"]
+        self.assertEqual([cmd[-1] for cmd in run_calls], ["pytest -k smoke"])
+        self.assertEqual(run_calls[0][run_calls[0].index("--memory") + 1], "1g")
+
 
 if __name__ == "__main__":
     unittest.main()

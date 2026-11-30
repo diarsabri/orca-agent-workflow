@@ -73,24 +73,36 @@ your-repo/
     └── skills/                      # 5 thin Claude discovery wrappers pointing to .agents/skills/
 ```
 
-**Optional flags:** `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+52 files) so you don't need `uvx` or PyPI at run time.
+**Optional flags:** `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+58 files) so you don't need `uvx` or PyPI at run time.
 
-See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 13 `.agents/workflow.py` commands.
+See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 14 `.agents/workflow.py` commands.
 
 ---
 
 ## Quick start
 
-### Option 1: Preview and install from the CLI
+### Option 1: Try standalone checks & review with zero committed files (no Orca required)
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/). `init` previews by default and only writes with `--apply`:
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/). Run base-trusted offline Docker checks or a fresh read-only review on **any plain Git repository** without committing any workflow files:
+
+```sh
+# Offline Docker checks using committed dependency manifests from main
+uvx orca-agent-workflow@0.2.1 gate --base main --preset python-deps --cmd "pytest"
+
+# Fresh read-only diff review + automatic review-gate validation (--dry-run previews with 0 model calls)
+uvx orca-agent-workflow@0.2.1 review --base main --reviewer claude:claude-opus-5-5 --dry-run
+```
+
+### Option 2: Adopt the full workflow in a repository (CLI preview/apply)
+
+`init` previews by default and only writes with `--apply`:
 
 ```sh
 uvx orca-agent-workflow@0.2.1 init --target ./my-project
 uvx orca-agent-workflow@0.2.1 init --target ./my-project --apply
 ```
 
-### Option 2: Let your coding agent set it up
+### Option 3: Let your coding agent set it up
 
 Open your project in **Claude Code, Codex, or OpenCode** and paste:
 
@@ -102,7 +114,7 @@ and show me what you verified.
 
 Prefer installing the setup skill explicitly? Run `npx skills add diarsabri/orca-agent-workflow --skill setup-orca-workflow --copy`.
 
-### Option 3: Try the mechanics offline (no model account or Orca needed)
+### Option 4: Try the mechanics offline (no model account or Orca needed)
 
 ```sh
 git clone https://github.com/diarsabri/orca-agent-workflow

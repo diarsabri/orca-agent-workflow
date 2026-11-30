@@ -11,26 +11,17 @@ import sys
 import time
 from pathlib import Path
 
-from orca_agent_workflow import task_scope
+from orca_agent_workflow import orca_client, policy, task_scope
 
 
 def orca(cli: str, *args: str, timeout: float = 30) -> tuple[int, dict]:
-    result = subprocess.run(
-        [cli, *args, "--environment", "local", "--json"],
-        capture_output=True, text=True, timeout=timeout,
+    return orca_client.run_orca(
+        args,
+        cli=cli,
+        timeout=timeout,
+        local_only=True,
+        runner=subprocess.run,
     )
-    try:
-        return result.returncode, json.loads(result.stdout)
-    except ValueError as exc:
-        details = []
-        stderr = (result.stderr or "").strip()
-        stdout = (result.stdout or "").strip()
-        if stderr:
-            details.append(f"stderr={stderr[:300]!r}")
-        if stdout:
-            details.append(f"stdout={stdout[:300]!r}")
-        suffix = f" (rc={result.returncode}" + (f", {', '.join(details)}" if details else "") + ")"
-        raise ValueError(f"Orca did not return a JSON receipt{suffix}.") from exc
 
 
 def exact_client(bundle: Path, scope: task_scope.Scope, args: argparse.Namespace, cli: str) -> dict:
@@ -98,7 +89,7 @@ def dispatch(args: argparse.Namespace) -> None:
     identity = exact_client(bundle, scope, args, cli)
     intent = {
         **identity, "run": args.run, "coordinator": coordinator,
-        "brief": str(brief), "brief_sha256": task_scope.digest(brief),
+        "brief": str(brief), "brief_sha256": policy.digest(brief),
         "title": args.title,
     }
     try:
@@ -133,7 +124,7 @@ def dispatch(args: argparse.Namespace) -> None:
                 time.sleep(min(0.5, remaining))
     else:
         raise ValueError("Timed out before dispatch. Inspect the original tab and rerun this command if it is still live.")
-    if exact_client(bundle, scope, args, cli) != identity or task_scope.digest(brief) != intent["brief_sha256"]:
+    if exact_client(bundle, scope, args, cli) != identity or policy.digest(brief) != intent["brief_sha256"]:
         raise ValueError("The terminal or brief changed while waiting.")
     # Reserve the one attempt before contacting Orca. Keep it even on an interrupted reply.
     try:
