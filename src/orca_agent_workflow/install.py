@@ -203,9 +203,10 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
         raise ValueError(f"No enabled planner profile for coordinator {agent!r} in template")
     if not review_gate.exact_model(agent, model):
         raise ValueError("The default coordinator profile needs an exact model ID")
-    if args.antigravity_planner is not None:
+    antigravity_planner = getattr(args, "antigravity_planner", None)
+    if antigravity_planner is not None:
         config["roles"]["planner"].append({
-            "agent": "antigravity", "model": args.antigravity_planner, "enabled": True,
+            "agent": "antigravity", "model": antigravity_planner, "enabled": True,
         })
     config["runtime"]["version"] = __version__
     config["project"] = {

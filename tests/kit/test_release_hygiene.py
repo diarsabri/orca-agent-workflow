@@ -113,6 +113,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 stack="other",
                 check=[],
                 coordinator="claude",
+                antigravity_planner=None,
             )
             rendered = json.loads(install.render_config(target, args).decode("utf-8"))
             self.assertEqual(rendered["runtime"]["package"], "orca-agent-workflow")
