@@ -20,6 +20,7 @@ COMMANDS = {
     "resume-dispatch": ("resume_dispatch", "Wait for Claude trust and dispatch a prepared brief"),
     "gate": ("run_gates", "Run project checks in the isolated gate container"),
     "native-check": ("native", "Run reviewed Xcode tests on the coordinator host"),
+    "review": ("review", "Run a fresh standalone read-only review and validate evidence"),
     "review-gate": ("review_gate", "Validate revision-bound review evidence"),
     "codex-review": ("codex_review", "Qualify or run the Codex reviewer adapter"),
 }

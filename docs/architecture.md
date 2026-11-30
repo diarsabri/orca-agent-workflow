@@ -49,13 +49,13 @@ During adoption and task execution, `adoption.py` tracks three distinct Git refe
 
 | Component | Module(s) | Responsibility |
 | --- | --- | --- |
-| **CLI & version guard** | `cli.py`, `__main__.py`, `executables.py`, `.agents/workflow.py` | Routes the 13 subcommands, enforces version pinning against `.agents/workflow.json`, and resolves host executables safely across POSIX and Windows. |
+| **CLI, policy & providers** | `cli.py`, `__main__.py`, `executables.py`, `policy.py`, `providers.py`, `orca_client.py`, `.agents/workflow.py` | Routes the 14 subcommands, enforces version pinning, loads base-commit policy, manages the `ProviderAdapter` registry, and resolves host/Orca executables safely across POSIX and Windows. |
 | **Adoption & migration** | `install.py`, `migrate.py`, `adoption.py`, `skills/setup-orca-workflow/scripts/adopt.py` | Safe non-overwriting scaffold (`init`), `.tmp/orca-agent-workflow/merge/` staging, v1 `migrate`, revision discovery, and Orca bootstrap. |
 | **Task intake & contract checks** | `start.py`, `check_sync.py`, `doctor.py` | Launches fresh Orca worktrees with non-retrying launch receipts (`start`/`status`), validates skill/adapter parity (`check`), and checks local prerequisites (`doctor`). |
 | **Task planning** | `task_plan.py`, `sensitive.json` | Parses an approved spec's `agent-task` JSON, validates paths and sensitive declarations, and writes manifests/briefs under `.tmp/agent-tasks/`. |
 | **Scoped worker broker & supervision** | `task_scope.py`, `resume_dispatch.py` | Freezes single-file MCP broker bundles (`prepare`), runs self-probes (`probe`), supervises Claude with file-only tools (`launch`/`serve`/`revoke`), and handles macOS Claude folder-trust handoffs (`resume-dispatch`). |
-| **Isolated & native checks** | `run_gates.py`, `gate.Dockerfile`, `native.py` | Builds trusted Docker images from committed refs and runs checks against clean Git snapshots with `--network=none` (`gate`), plus reviewed macOS/Xcode simulator tests (`native-check`). |
-| **Independent review & evidence gate** | `codex_review.py`, `review_gate.py` | Qualifies and runs frozen-input read-only Codex reviews (`codex-review`), and validates revision-bound review receipts, base policy hashes, coverage, and sensitive-file checks (`review-gate`). |
+| **Isolated & native checks** | `run_gates.py`, `gate*.Dockerfile`, `native.py` | Builds trusted Docker images from committed refs (or built-in `stdlib`/`python-deps`/`node` presets) and runs checks against clean Git snapshots with `--network=none` (`gate`, also standalone), plus reviewed macOS/Xcode simulator tests (`native-check`). |
+| **Independent review & evidence gate** | `review.py`, `codex_review.py`, `review_gate.py` | Orchestrates standalone Orca-free fresh read-only reviews with auto-corroborated `review.json` (`review`), qualifies/runs Codex reviews (`codex-review`), and validates revision-bound review receipts, base policy hashes, coverage, and sensitive-file checks (`review-gate`). |
 | **Skills & recovery** | `.agents/skills/*`, `session_context.py` | Canonical markdown procedures (5 project skills + 1 standalone setup skill) and model-free Claude/Codex JSONL transcript recovery. |
 
 ---
