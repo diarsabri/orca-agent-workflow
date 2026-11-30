@@ -1622,7 +1622,7 @@ def _signal_process_group(
         return
     try:
         os.killpg(target, sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -1644,20 +1644,22 @@ def _terminate_process(process: subprocess.Popen[Any], pgid: int | None = None) 
 def _cleanup_process_group(pgid: int | None) -> None:
     if WINDOWS or pgid is None or pgid == os.getpgrp():
         return
+    # macOS can raise EPERM (PermissionError) when signaling a process group whose
+    # leader is already tearing down or exited.
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return
         time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
