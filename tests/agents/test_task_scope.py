@@ -538,10 +538,15 @@ class TaskScopeTests(unittest.TestCase):
         real.write_text("#!/bin/sh\n")
         real.chmod(0o755)
         posix_search = os.pathsep.join(["", ".", str(planted), str(nonexec), str(outside)])
+        nonexec_file = (nonexec / "docker").resolve()
         access_cm = (
-            patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
-            if os.name == "nt" or not os.access(real, os.X_OK)
-            else patch.object(os, "access", wraps=os.access)
+            patch.object(os, "access", side_effect=lambda p, m: Path(p).resolve() != nonexec_file)
+            if os.name == "nt"
+            else (
+                patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+                if not os.access(real, os.X_OK)
+                else patch.object(os, "access", wraps=os.access)
+            )
         )
         with (
             patch.object(module, "WINDOWS", False),
@@ -610,10 +615,15 @@ class TaskScopeTests(unittest.TestCase):
             path.write_text("#!/bin/sh\n")
             path.chmod(mode)
         real = custom_bin / "git"
+        nonexec_git = (nonexec_dir / "git").resolve()
         access_cm = (
-            patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
-            if os.name == "nt" or not os.access(real, os.X_OK)
-            else patch.object(os, "access", wraps=os.access)
+            patch.object(os, "access", side_effect=lambda p, m: Path(p).resolve() != nonexec_git)
+            if os.name == "nt"
+            else (
+                patch.object(os, "access", side_effect=lambda p, m: bool(os.stat(p).st_mode & 0o111))
+                if not os.access(real, os.X_OK)
+                else patch.object(os, "access", wraps=os.access)
+            )
         )
         # PATH has no /usr/bin at all (simulating NixOS / Homebrew-only git).
         search = os.pathsep.join(["", ".", str(planted), str(nonexec_dir), str(custom_bin)])
@@ -663,7 +673,7 @@ class TaskScopeTests(unittest.TestCase):
             "print('STANDALONE_OK')\n"
         )
         result = subprocess.run(
-            [sys.executable, "-I", "-c", probe_script, str(frozen)],
+            [sys.executable, "-I", "-S", "-c", probe_script, str(frozen)],
             capture_output=True,
             text=True,
             timeout=15,

@@ -46,7 +46,7 @@ def find_executable(name: str, *, reject_batch: bool = False) -> str | None:
         if WINDOWS:
             if reject_batch:
                 reject_batch_launcher(found, name)
-            if not PureWindowsPath(found).is_absolute():
+            if not (PureWindowsPath(found).is_absolute() or found.startswith("/")):
                 raise ValueError(
                     f"{found} is not a native {name}.exe; put an absolute path first on PATH"
                 )

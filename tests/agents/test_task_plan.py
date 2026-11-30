@@ -265,6 +265,7 @@ class TaskPlanTests(unittest.TestCase):
     def test_frontmatter_status_strict_matching_and_quotes(self):
         spec = self.root / "specs/example.md"
         body = SPEC.split("---\n", 2)[2]
+        self.git("config", "core.autocrlf", "false")
 
         for valid in (
             '---\nstatus: approved\n---\n' + body,
@@ -277,7 +278,8 @@ class TaskPlanTests(unittest.TestCase):
         ):
             with self.subTest(valid=valid.splitlines()[:3]):
                 spec.write_bytes(valid.encode("utf-8"))
-                if self.git("status", "--porcelain"):
+                self.git("add", "specs/example.md")
+                if self.git("diff", "--cached", "--name-only").strip():
                     self.commit("valid status")
                 task_plan.require_approved(self.root, "specs/example.md")
 

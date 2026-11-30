@@ -163,17 +163,19 @@ class PrerequisiteTests(unittest.TestCase):
             (outside / "orca.exe").write_bytes(b"real")
             old_cwd = Path.cwd()
             os.chdir(decoy_cwd)
-            self.addCleanup(os.chdir, old_cwd)
-            with (
-                patch.object(helper, "WINDOWS", True),
-                patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(outside)])}),
-            ):
-                self.assertEqual(helper.orca_executable(), str(outside / "orca.exe"))
-            with (
-                patch.object(helper, "WINDOWS", True),
-                patch.dict(os.environ, {"PATH": os.pathsep.join(["", "."])}),
-            ):
-                self.assertIsNone(helper.orca_executable())
+            try:
+                with (
+                    patch.object(helper, "WINDOWS", True),
+                    patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(outside)])}),
+                ):
+                    self.assertEqual(helper.orca_executable(), str(outside / "orca.exe"))
+                with (
+                    patch.object(helper, "WINDOWS", True),
+                    patch.dict(os.environ, {"PATH": os.pathsep.join(["", "."])}),
+                ):
+                    self.assertIsNone(helper.orca_executable())
+            finally:
+                os.chdir(old_cwd)
 
     def test_bootstrap_guards_against_missing_orca_before_open(self):
         initial = {
