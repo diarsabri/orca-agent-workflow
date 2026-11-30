@@ -1,6 +1,6 @@
 # Orca Agent Workflow
 
-**A structured, guardrailed workflow for building software with Claude Code and Codex in [Orca](https://github.com/stablyai/orca).**
+**A structured, guardrailed workflow for building software with Claude Code, Codex, Gemini CLI, and Antigravity—works standalone via `uvx` on any Git repo, or with [Orca](https://github.com/stablyai/orca) for multi-worktree orchestration.**
 
 ```mermaid
 flowchart LR
@@ -19,15 +19,15 @@ You describe a task, approve a concrete plan, and review the resulting PR. Orca 
 
 Suppose you ask, **“Show a weekly total in my habit tracker.”**
 
-1. **Agree on what done looks like.** Your coordinator clarifies edge cases (e.g., Monday start, zero for an empty week), writes down the plan, the files that may change, and how it will verify the result. You approve that spec.
-2. **Build inside an explicit scope.** Orca gives the task its own worktree. The implementer edits only approved files and must ask before expanding scope.
-3. **Verify in isolation and get a fresh reading.** Checks run in a clean, offline Docker container (`--network=none`, no host env). A fresh reviewer from a different provider checks the complete diff against the spec and test evidence.
-4. **Decide whether to merge.** You get the PR, exact checks run, reviewer findings, and any open questions—and you make the merge decision.
+1. **Agree on what done looks like.** Your coordinator clarifies edge cases (e.g., Monday start, zero for an empty week), writes down an Intent & Invariant spec (objective, acceptance criteria, invariants, and verification commands), and gets your approval.
+2. **Build inside an explicit sandbox.** Orca gives the task its own worktree. A credential-scrubbed `sandbox-worker` (Claude or Codex) implements and iterates against local tests, or an opt-in Claude file-only broker restricts edits to exact approved paths.
+3. **Verify in isolation and get a fresh reading.** Checks run in a clean, offline Docker container (`--network=none`, no host env) using built-in `stdlib`, `python-deps`, or `node` presets (or your own Dockerfile). A fresh reviewer from a different provider (Claude, Codex, or Gemini CLI) checks the complete diff against the spec and test evidence.
+4. **Decide whether to merge.** You get the PR, exact checks run, reviewer findings, and an optional `decision-brief` summarizing open risks—and you make the merge decision.
 
 ### Five failure modes it prevents
 
 - **Branches weakening their own rules** — Policy and gate Dockerfiles are read from the reviewed base commit (`git show <base>:.agents/workflow.json`), never the working tree.
-- **Implementers wandering out of scope** — The scoped Claude broker serves approved file tools only (no shell, network, or commits).
+- **Implementers leaking secrets or wandering out of scope** — `sandbox-worker` strips host credentials before running local test loops, and the opt-in Claude file broker serves approved file tools only (no shell, network, or commits).
 - **Host-only test passes** — `gate` streams a clean Git snapshot into a disposable offline Docker container.
 - **Stale or incomplete AI reviews** — `review-gate` rejects stale commit SHAs, silent model fallbacks, self-review, or unreviewed sensitive files.
 - **Duplicate writers on retry or handoff** — Non-retrying launch receipts and model-free transcript inspection (`session-recover`) prevent overlapping writers.
@@ -91,6 +91,10 @@ uvx orca-agent-workflow@0.2.1 gate --base main --preset python-deps --cmd "pytes
 
 # Fresh read-only diff review + automatic review-gate validation (--dry-run previews with 0 model calls)
 uvx orca-agent-workflow@0.2.1 review --base main --reviewer claude:claude-opus-5-5 --dry-run
+
+# Benchmark a reviewer against labeled synthetic diffs, or generate an advisory decision brief
+uvx orca-agent-workflow@0.2.1 eval-review --dry-run
+uvx orca-agent-workflow@0.2.1 decision-brief --base main
 ```
 
 ### Option 2: Adopt the full workflow in a repository (CLI preview/apply)
@@ -147,7 +151,7 @@ Model calls: 0. Independent model review: not run.
 | **Implementer** | Sandboxed native worker (`sandbox-worker`) or Claude file-only broker | Lightweight Intent & Invariant specs run via `sandbox-worker` (scrubbed env, full test loop); opt-in `--confinement file-broker` uses the Claude MCP broker. |
 | **Independent Reviewer** | Claude Code, Codex (opt-in), or Gemini CLI (opt-in) | Codex (`codex-review qualify`, macOS/Linux) and Gemini CLI (`gemini-review qualify`, macOS/Linux/Windows) unlock cross-family review. |
 | **OpenCode** | Setup & shared instructions | Confined worker dispatch is not qualified. |
-| **Checks & OS** | macOS, Linux, Windows (native) | Docker runs offline gates (starter image is Python stdlib + Git + `make`); `native-check` supports Apple/Xcode host tests on macOS. |
+| **Checks & OS** | macOS, Linux, Windows (native) | Docker runs offline gates with built-in `stdlib`, `python-deps`, and `node` presets (or custom Dockerfiles); `native-check` supports Apple/Xcode host tests on macOS. |
 
 ---
 
@@ -160,7 +164,7 @@ Browse the [documentation index](docs/README.md) or jump directly to:
 | [docs/getting-started.md](docs/getting-started.md) | Walk through your first task from setup to human merge. |
 | [docs/setup-reference.md](docs/setup-reference.md) | Detailed setup, Orca bootstrap, manual CLI flags, Antigravity planner handoff, `native-check`, and `migrate`. |
 | [docs/skills.md](docs/skills.md) | Detailed breakdown of all 6 skills: triggers, inputs, outputs, references, and bundled scripts. |
-| [docs/installed-files.md](docs/installed-files.md) | Exact 27-file layout, optional flags (`--opencode`, `--pre-push-hook`, `--vendor`), merge rules, and all 13 CLI commands. |
+| [docs/installed-files.md](docs/installed-files.md) | Exact 27-file layout (and 3-path `--minimal` mode), optional flags (`--minimal`, `--opencode`, `--pre-push-hook`, `--vendor`), merge rules, and all 18 CLI commands. |
 | [docs/architecture.md](docs/architecture.md) | System design, base-commit policy trust anchor, 3-revision model, runtime pinning, and package module map. |
 | [docs/security.md](docs/security.md) | Confinement boundaries, POSIX/Windows broker mechanics, Docker gate isolation, and explicit threat-model non-goals. |
 | [docs/compatibility.md](docs/compatibility.md) | Supported clients, Antigravity planner limits, OS/Windows caveats, and qualification requirements. |

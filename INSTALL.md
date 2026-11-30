@@ -24,9 +24,12 @@ when missing. Orca is needed to run the workflow, not to begin its installation.
    for the agent, not a reason to hand the user another manual tutorial.
 4. Distinguish the current setup agent from the future task coordinator. OpenCode
    can perform setup, but the kit's enabled task-coordinator profiles are currently
-   Claude/Codex and implementation requires Claude Code. Resolve missing clients
-   and real account preferences; do not silently claim an unavailable template
-   provider is ready or enable unsupported worker profiles.
+   Claude/Codex (with Antigravity as an experimental opt-in planner). Sandboxed
+   implementation (`sandbox-worker`) supports Claude or Codex, while opt-in
+   `file-broker` implementation requires Claude Code; independent review supports
+   Claude Code, Codex (opt-in, macOS/Linux), and Gemini CLI (opt-in, cross-platform).
+   Resolve missing clients and real account preferences; do not silently claim an
+   unavailable template provider is ready or enable unsupported worker profiles.
 5. Follow the skill completely. Bootstrap Orca and preview the published install with
    `uvx orca-agent-workflow@0.2.1 init`. Repeat with `--apply`, merge custom
    instructions, configure project checks/runtime, and validate the result. The

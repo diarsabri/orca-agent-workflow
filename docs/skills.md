@@ -90,7 +90,7 @@ All five skills below are installed into `.agents/skills/` by `init --apply`.
 - **What it does:**
   1. Generates the reviewer manifest and frozen inputs (`full.diff`, `changed-paths.txt`, `sensitive-paths.txt`, `base-AGENTS.md`, `coordinator-checks.md`) via `workflow.py plan --role reviewer --base <base>`.
   2. Prefers an enabled reviewer from a provider different from the planner's (disclosing any fallback in `review.json`).
-  3. Runs the reviewer in a fresh session via the scoped Claude adapter or locally qualified `codex-review run`.
+  3. Runs the reviewer in a fresh session via the unified `review` CLI, scoped Claude adapter, locally qualified `codex-review run` (macOS/Linux), or cross-platform `gemini-review run`.
   4. Validates `report.md`, `launch.json`, `review.json`, `sensitive-paths.txt`, and base policy using `review-gate` at the base-pinned runtime version.
   5. Allows up to `max_fix_rounds` (default `2`) to resolve blockers, then stops for human direction.
 - **Bundled references:**
@@ -124,6 +124,6 @@ All five skills below are installed into `.agents/skills/` by `init --apply`.
 
 ## Related docs
 
-- [Installed files & CLI reference](installed-files.md) — Exact file tree added to your repo and all 13 `workflow.py` commands.
+- [Installed files & CLI reference](installed-files.md) — Exact file tree added to your repo (and `--minimal` mode) plus all 18 `workflow.py` commands.
 - [Getting started](getting-started.md) — Adoption walkthrough and running your first task.
 - [Architecture](architecture.md) — How skills, policies, bundles, and gates fit together.

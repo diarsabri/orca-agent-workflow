@@ -5,7 +5,7 @@
 | What do you want to do? | Where to go |
 | --- | --- |
 | Learn what the 6 skills are and when each one runs | [Skills guide](skills.md) |
-| See the exact 27 files installed into your repo and all 13 CLI commands | [Installed files & CLI reference](installed-files.md) |
+| See the exact 27 files (or 3-path `--minimal` layout) and all 18 CLI commands | [Installed files & CLI reference](installed-files.md) |
 | Set up a project by hand, upgrade it, or recover a missing session | [Setup reference](setup-reference.md) |
 | See which agents, operating systems, and tools work together | [Compatibility](compatibility.md) |
 | Try the workflow mechanics without a model account | [Run the offline demo](setup-reference.md#try-the-offline-demo) |

@@ -17,10 +17,10 @@ flowchart LR
 
 ## Core design principles
 
-1. **Role separation.** Planning needs full codebase context; implementation benefits from a narrow, explicit file scope; review needs a fresh context and the complete diff. Separating those roles makes permission boundaries and handoffs explicit across providers.
-2. **Spec as access contract.** An approved, committed spec under `specs/` defines both acceptance criteria and exact `read`, `write`, and `sensitive` paths. Workers cannot expand their own scope.
+1. **Role separation.** Planning needs full codebase context; implementation benefits from a credential-scrubbed sandbox (or an opt-in file-only scope); review needs a fresh context and the complete diff. Separating those roles makes permission boundaries and handoffs explicit across providers (Claude, Codex, Gemini CLI, and opt-in Antigravity).
+2. **Spec as contract.** An approved, committed spec under `specs/` defines intent, acceptance criteria, invariants, and verification commands (and exact `read`/`write`/`sensitive` paths when using the opt-in `file-broker` mode). Workers cannot expand their own scope.
 3. **Policy read from the reviewed base commit.** Neither a feature branch nor a worker can weaken its own rules: `scope prepare` and `review-gate` load `.agents/workflow.json` via `git show <base>:.agents/workflow.json`, never from the working tree.
-4. **Thin repository footprint.** Adopting projects receive **27 files** (shared contract, `.agents/workflow.json`, thin `.agents/workflow.py` launcher, skills, and thin client adapters) and zero runtime code unless `--vendor` is requested. See [installed-files.md](installed-files.md).
+4. **Thin repository footprint.** Adopting projects receive **27 files** by default—or just **3 paths** with `init --minimal` (`.agents/workflow.json`, `AGENTS.md`, `.gitignore`)—and zero runtime code unless `--vendor` is requested. Standalone `gate`, `review`, `eval-review`, and `decision-brief` require zero committed files. See [installed-files.md](installed-files.md).
 
 ---
 
@@ -69,6 +69,6 @@ During adoption and task execution, `adoption.py` tracks three distinct Git refe
 ## Related docs
 
 - [Skills guide](skills.md) — What each of the 6 skills does and when it runs.
-- [Installed files & CLI reference](installed-files.md) — Exact file inventory and all 13 `workflow.py` commands.
+- [Installed files & CLI reference](installed-files.md) — Exact file inventory (full & `--minimal`) and all 18 `workflow.py` commands.
 - [Security model](security.md) — Detailed confinement mechanics and threat-model boundaries.
 - [Compatibility](compatibility.md) — Supported clients, OS caveats, and qualification requirements.

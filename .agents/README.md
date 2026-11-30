@@ -1,6 +1,6 @@
 # Using this project's Orca workflow
 
-This repository uses [Orca Agent Workflow](https://github.com/diarsabri/orca-agent-workflow) to coordinate planning, scoped implementation, isolated checks, and independent review across Claude Code and Codex in [Orca](https://github.com/stablyai/orca).
+This repository uses [Orca Agent Workflow](https://github.com/diarsabri/orca-agent-workflow) to coordinate planning, sandboxed or file-scoped implementation, isolated checks, and independent review across Claude Code, Codex, Gemini CLI, and opt-in Antigravity (using [Orca](https://github.com/stablyai/orca) for multi-worktree sessions, or standalone `gate`/`review`/`eval-review`/`decision-brief` commands).
 
 ## Setting up a new machine
 
@@ -47,7 +47,7 @@ python3 .agents/workflow.py start "Your task" --dry-run
 
 - [WORKFLOW.md](WORKFLOW.md) — End-to-end execution runbook in this repo.
 - [Skills guide](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/skills.md) — What each installed skill does and when it runs.
-- [Installed files & CLI reference](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/installed-files.md) — File-by-file layout and all 13 `workflow.py` commands.
+- [Installed files & CLI reference](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/installed-files.md) — File-by-file layout (full & `--minimal`) and all 18 `workflow.py` commands.
 - [Architecture](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/architecture.md), [compatibility](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/compatibility.md), and [security model](https://github.com/diarsabri/orca-agent-workflow/blob/main/docs/security.md) for the pinned runtime version.
 
 ## Upgrading from an earlier layout (v1)
