@@ -1,5 +1,10 @@
 # Orca Agent Workflow
 
+> [!IMPORTANT]
+> **This project has moved to [diarsabri/trustship](https://github.com/diarsabri/trustship)** (PyPI package: [`trustship`](https://pypi.org/project/trustship/)).
+>
+> All future development, releases, and standalone `uvx` CLI commands (`uvx trustship gate`, `uvx trustship review`, `uvx trustship init`) live there. This repository is archived for reference only.
+
 **A structured, guardrailed workflow for building software with Claude Code, Codex, Gemini CLI, and Antigravity—works standalone via `uvx` on any Git repo, or with [Orca](https://github.com/stablyai/orca) for multi-worktree orchestration.**
 
 ```mermaid
