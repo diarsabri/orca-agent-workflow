@@ -224,6 +224,7 @@ class InitTests(unittest.TestCase):
         # Only deliberate platform splits may skip; anything else is lost coverage.
         platform_only = {
             "Windows broker path",
+            "POSIX process group cleanup",
             "Probes create canaries in /tmp; qualification is POSIX-only",
             "8.3 short names are disabled on this volume",
             "Creating symlinks needs Windows Developer Mode or admin rights",
