@@ -115,7 +115,7 @@ Five 12-line wrappers (`start-task`, `spec-and-delegate`, `review-pr`, `project-
 | `--minimal` | **3 paths total** | Installs only `.agents/workflow.json` (`install_mode: "minimal"`), compact `AGENTS.md` (merge candidate if existing), and `.gitignore` `.tmp/` rule; pair with per-user plugin manifests (`.claude-plugin/`, `.codex-plugin/`). |
 | `--opencode` | **+5 files** (32 total) | Thin command adapters in `.opencode/commands/{start-task,spec-and-delegate,review-pr,project-handoff,session-recover}.md` routing OpenCode to `AGENTS.md` and `.agents/skills/`. |
 | `--pre-push-hook` | **+1 file** (28 total) | Executable `.githooks/pre-push` script blocking direct pushes to `main` and `master`. Not enabled automatically; activate with `git config core.hooksPath .githooks`. |
-| `--vendor` | **+60 files** (87 total) | Copies the entire `orca_agent_workflow` package into `.agents/runtime/orca_agent_workflow/` (23 Python modules, 3 gate Dockerfiles, `sensitive.json`, and 33 packaged template files) so `.agents/workflow.py` runs completely offline without `uvx` or PyPI. |
+| `--vendor` | **+62 files** (89 total) | Copies the entire `orca_agent_workflow` package into `.agents/runtime/orca_agent_workflow/` (25 Python modules, 3 gate Dockerfiles, `sensitive.json`, and 33 packaged template files) so `.agents/workflow.py` runs completely offline without `uvx` or PyPI. |
 
 ### Vendored runtime modules (`--vendor`)
 
@@ -128,7 +128,7 @@ When `--vendor` is used, `.agents/runtime/orca_agent_workflow/` contains:
 | `start.py`, `check_sync.py`, `doctor.py` | Orca workspace launcher (`start`/`status`), contract validator (`check`, full & minimal modes), and prerequisite probe (`doctor`). |
 | `task_plan.py`, `sandbox_worker.py`, `task_scope.py`, `resume_dispatch.py` | Intent & file-scope planner (`plan`), credential-scrubbed sandboxed worker runner (`sandbox-worker`), opt-in file-only MCP broker (`scope`), and macOS Claude folder-trust waiter (`resume-dispatch`). |
 | `run_gates.py`, `gate*.Dockerfile`, `native.py` | Offline Docker check runner (`gate`, including standalone zero-config `--base`/`--cmd`/`--preset`), starter images (`stdlib`, `python-deps`, `node`), and macOS/Xcode host test runner (`native-check`). |
-| `review.py`, `review_gate.py`, `codex_review.py`, `gemini_review.py`, `sensitive.json` | Unified standalone read-only review runner (`review`), revision-bound review validator (`review-gate`), Codex & Gemini CLI reviewer qualifiers/runners (`codex-review`, `gemini-review`), and built-in sensitive path rules. |
+| `review.py`, `review_gate.py`, `codex_review.py`, `gemini_review.py`, `eval_review.py`, `decision_brief.py`, `sensitive.json` | Unified standalone read-only review runner (`review`), revision-bound validator (`review-gate`), Codex & Gemini CLI adapters (`codex-review`, `gemini-review`), labeled-diff reviewer eval harness (`eval-review`), fail-closed advisory router (`decision-brief`), and built-in sensitive path rules. |
 | `template/` | Packaged scaffold assets (kept so a vendored copy remains self-contained). |
 
 ---
@@ -167,6 +167,8 @@ Every workflow operation runs through the pinned launcher `python3 .agents/workf
 | `codex-review` | Qualify a local Codex binary/profile (`qualify`) and run a frozen-input read-only Codex review (`run`). |
 | `gemini-review` | Qualify a local Gemini CLI binary (`qualify`, macOS/Linux/Windows) and run a frozen-input read-only Gemini review (`run`). |
 | `review-gate` | Validate revision-bound review evidence (`report.md`, `launch.json`, `review.json`, `sensitive-paths.txt`, and base policy) at the base commit's pinned version. |
+| `eval-review` | Score any read-only reviewer against the built-in 6-case synthetic defect/clean corpus or local `--cases` with strict label isolation (`--dry-run` verifies isolation with 0 model calls). |
+| `decision-brief` | Deterministically route `gate` + `review` + worker evidence into `revise`, `escalate`, or `ready_for_human_merge` (fail-closed) and emit PR-ready Markdown/JSON briefs plus local advisory history metrics. |
 | `init` | Preview or apply workflow adoption into a target repository (`--target`, `--apply`, `--minimal`, `--vendor`, `--opencode`, `--pre-push-hook`). |
 | `migrate` | Preview or apply migration from legacy v1 layouts or shrink a full v0.2 checkout to minimal mode (`--minimal`) without deleting files. |
 

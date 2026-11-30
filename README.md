@@ -73,9 +73,9 @@ your-repo/
     └── skills/                      # 5 thin Claude discovery wrappers pointing to .agents/skills/
 ```
 
-**Optional flags:** `--minimal` installs only **3 paths** (`.agents/workflow.json`, `AGENTS.md`, `.gitignore`) for per-user plugin/skill installs (`.claude-plugin/` and `.codex-plugin/`), `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+60 files) so you don't need `uvx` or PyPI at run time.
+**Optional flags:** `--minimal` installs only **3 paths** (`.agents/workflow.json`, `AGENTS.md`, `.gitignore`) for per-user plugin/skill installs (`.claude-plugin/` and `.codex-plugin/`), `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+62 files) so you don't need `uvx` or PyPI at run time.
 
-See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 16 `.agents/workflow.py` commands.
+See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 18 `.agents/workflow.py` commands.
 
 ---
 

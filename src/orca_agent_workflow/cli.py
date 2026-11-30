@@ -25,6 +25,8 @@ COMMANDS = {
     "review-gate": ("review_gate", "Validate revision-bound review evidence"),
     "codex-review": ("codex_review", "Qualify or run the Codex reviewer adapter"),
     "gemini-review": ("gemini_review", "Qualify or run the Gemini CLI reviewer adapter"),
+    "eval-review": ("eval_review", "Score a reviewer against labeled synthetic defect/clean diffs"),
+    "decision-brief": ("decision_brief", "Emit a fail-closed advisory routing and human decision brief"),
 }
 # init and migrate run before a project pins a version; review-gate checks itself against
 # the reviewed base's pin, not the branch's working tree.
