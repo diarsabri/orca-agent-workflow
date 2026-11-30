@@ -25,9 +25,15 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 try:
-    from orca_agent_workflow import executables as _executables
+    from orca_agent_workflow import (
+        executables as _executables,
+        orca_client as _orca_client,
+        policy as _policy,
+    )
 except ImportError:  # Standalone frozen bundle executed under `python -I`
     _executables = None
+    _orca_client = None
+    _policy = None
 
 SELF = Path(__file__).resolve()
 LIMIT = 2_000_000
@@ -48,7 +54,7 @@ WORKFLOW_PREFIXES = {
     (".tmp", "agent-reviews"),
 }
 SENSITIVE_FILE = SELF.parent / "sensitive.json"
-CONFIG = ".agents/workflow.json"
+CONFIG = _policy.CONFIG if _policy is not None else ".agents/workflow.json"
 # Backstop only: the coordinator's exact per-task allowlist is the primary control.
 CREDENTIAL_DIRS = {".git", ".aws", ".ssh"}
 CREDENTIAL_FILES = {".npmrc", ".netrc", ".pgpass"}
@@ -192,6 +198,8 @@ def project_folder() -> Path:
 
 def project_root(start: Path | None = None) -> Path:
     """The Git checkout the command runs in; the runtime no longer lives inside it."""
+    if _policy is not None:
+        return _policy.project_root(start, git_exec=git_executable)
     folder = (start or Path.cwd()).resolve()
     output = subprocess.run(
         [git_executable(folder), "-C", str(folder), "rev-parse", "--show-toplevel"],
@@ -268,16 +276,23 @@ def is_workflow_control(parts: tuple[str, ...]) -> bool:
 
 def sensitive_patterns(extra: list[str] | tuple[str, ...] = ()) -> list[str]:
     """The runtime's default patterns plus the project's own from its trusted config."""
+    if _policy is not None:
+        return _policy.sensitive_patterns(extra, sensitive_file=SENSITIVE_FILE)
     data = json.loads(SENSITIVE_FILE.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not all(
-        isinstance(p, str) and p for p in data.get("patterns", [None])
+    patterns = data.get("patterns") if isinstance(data, dict) else None
+    if (
+        not isinstance(patterns, list)
+        or not patterns
+        or not all(isinstance(p, str) and p for p in patterns)
     ):
         raise ValueError("sensitive.json must hold a non-empty list of glob patterns")
-    return [p.casefold() for p in [*data["patterns"], *extra]]
+    return [p.casefold() for p in [*patterns, *extra]]
 
 
 def load_config(data: bytes) -> dict[str, Any]:
     """Parse `.agents/workflow.json`: project, runtime pin, roles, gates and sensitive paths."""
+    if _policy is not None:
+        return _policy.load_config(data)
     config = json.loads(data.decode("utf-8"))
     project = config.get("project") if isinstance(config, dict) else None
     if (
@@ -298,6 +313,8 @@ def load_config(data: bytes) -> dict[str, Any]:
 
 def roles_policy(config: dict[str, Any]) -> dict[str, Any]:
     """The roles view that profile checks and the review gate validate against."""
+    if _policy is not None:
+        return _policy.roles_policy(config)
     return {
         "version": 2,
         "repository": config["project"]["repository"],
@@ -311,6 +328,10 @@ def roles_policy(config: dict[str, Any]) -> dict[str, Any]:
 
 def base_config(root: Path, ref: str) -> tuple[bytes, dict[str, Any]]:
     """The configuration as committed at a reviewed ref, never the working tree."""
+    if _policy is not None:
+        return _policy.base_config(
+            root, ref, reader=lambda r, c, p: git_bytes(r, "show", f"{c}:{p}")
+        )
     if not re.fullmatch(r"[0-9a-f]{40}", ref):
         raise ValueError("The trusted policy ref must be a full commit SHA")
     try:
@@ -324,12 +345,18 @@ def base_config(root: Path, ref: str) -> tuple[bytes, dict[str, Any]]:
     return data, load_config(data)
 
 
-def is_sensitive(value: str, patterns: list[str]) -> bool:
+def is_sensitive(value: str, patterns: list[str] | None = None) -> bool:
     """Gate, build and deploy inputs: allowed only when the approved spec marks them."""
+    active = sensitive_patterns() if patterns is None else patterns
+    if _policy is not None:
+        return _policy.is_sensitive(value, active)
     path = value.casefold()
     name = path.rsplit("/", 1)[-1]
     # Patterns with a slash match the whole path; others match only the file name.
-    return any(fnmatch.fnmatchcase(path if "/" in p else name, p) for p in patterns)
+    return any(
+        fnmatch.fnmatchcase(path if "/" in p else name, p)
+        for p in (pat.casefold() for pat in active)
+    )
 
 
 class ScopeEnded(ValueError):
@@ -337,10 +364,14 @@ class ScopeEnded(ValueError):
 
 
 def sha(data: bytes) -> str:
+    if _policy is not None:
+        return _policy.digest_bytes(data)
     return hashlib.sha256(data).hexdigest()
 
 
 def digest(path: Path) -> str:
+    if _policy is not None:
+        return _policy.digest(path)
     return sha(path.read_bytes())
 
 
@@ -355,6 +386,8 @@ def atomic_json(path: Path, value: Any) -> None:
 
 
 def git_bytes(root: Path, *args: str) -> bytes:
+    if _policy is not None:
+        return _policy.git_bytes(root, *args, git_exec=git_executable)
     return subprocess.check_output(
         [
             git_executable(root),
@@ -483,6 +516,13 @@ def _check_cli_payload_length(args: tuple[str, ...], label: str) -> None:
 
 
 def orca(*args: str) -> dict[str, Any]:
+    if _orca_client is not None:
+        return _orca_client.orca_json(
+            ("orchestration", *args),
+            cli=orca_executable(),
+            timeout=30,
+            runner=subprocess.run,
+        )
     result = subprocess.run(
         [orca_executable(), "orchestration", *args, "--json"],
         capture_output=True,
@@ -493,11 +533,21 @@ def orca(*args: str) -> dict[str, Any]:
     try:
         data = json.loads(result.stdout)
     except ValueError as exc:
-        raise ValueError("Orca returned no valid receipt") from exc
+        details = []
+        stderr = (result.stderr or "").strip()
+        stdout = (result.stdout or "").strip()
+        if stderr:
+            details.append(f"stderr={stderr[:300]!r}")
+        if stdout:
+            details.append(f"stdout={stdout[:300]!r}")
+        suffix = f" (rc={result.returncode}" + (f", {', '.join(details)}" if details else "") + ")"
+        raise ValueError(f"Orca did not return a JSON receipt{suffix}.") from exc
     if not isinstance(data, dict):
         raise ValueError("Orca returned an invalid receipt shape")
     if result.returncode or data.get("ok") is not True:
-        raise ValueError("Orca operation failed: " + str(data.get("error", result.stderr[:300])))
+        error = data.get("error")
+        detail = str(error) if error is not None else (result.stderr or "").strip()[:300]
+        raise ValueError(f"Orca operation failed: {detail}")
     if not isinstance(data.get("result"), dict):
         raise ValueError("Orca returned an invalid result shape")
     return data["result"]

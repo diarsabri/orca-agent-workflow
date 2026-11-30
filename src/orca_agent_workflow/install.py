@@ -11,7 +11,15 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from orca_agent_workflow import __version__, adoption, executables, native, review_gate, task_scope
+from orca_agent_workflow import (
+    __version__,
+    adoption,
+    executables,
+    native,
+    providers,
+    review_gate,
+    task_scope,
+)
 
 PACKAGE = Path(__file__).resolve().parent
 TEMPLATE = PACKAGE / "template"
@@ -104,8 +112,9 @@ def detect(root: Path) -> tuple[str, list[str]]:
 
 def _has_executable(name: str, target: Path) -> bool:
     try:
-        if name == "claude":
-            executables.claude_executable(target)
+        adapter = providers.get_provider(name)
+        if adapter is not None:
+            adapter.resolve_executable(target)
         else:
             executables.host_executable(name, target)
         return True
@@ -184,12 +193,10 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
     checks = args.check if args.check is not None else checks
     if any(not isinstance(c, str) or not c.strip() for c in checks):
         raise ValueError("Verification commands must be non-empty")
-    agent = args.coordinator or (
-        "claude"
-        if _has_executable("claude", target)
-        else "codex"
-        if _has_executable("codex", target)
-        else "claude"
+    coordinators = providers.coordinator_agents()
+    agent = args.coordinator or next(
+        (name for name in coordinators if _has_executable(name, target)),
+        coordinators[0] if coordinators else "claude",
     )
     model = next(
         (
@@ -201,7 +208,7 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
     )
     if model is None:
         raise ValueError(f"No enabled planner profile for coordinator {agent!r} in template")
-    if not review_gate.exact_model(agent, model):
+    if not providers.exact_model(agent, model, role="coordinator"):
         raise ValueError("The default coordinator profile needs an exact model ID")
     antigravity_planner = getattr(args, "antigravity_planner", None)
     if antigravity_planner is not None:
@@ -349,7 +356,7 @@ def main() -> int:
     parser.add_argument("--repository", help="Repository owner/name (default: origin)")
     parser.add_argument("--stack", choices=("python", "node", "other"))
     parser.add_argument("--check", action="append", help="Verification command; repeatable")
-    parser.add_argument("--coordinator", choices=("claude", "codex"))
+    parser.add_argument("--coordinator", choices=providers.coordinator_agents())
     parser.add_argument(
         "--antigravity-planner", metavar="MODEL",
         help="Enable an exact Gemini 4 Neon model for planning through Antigravity",
@@ -371,7 +378,7 @@ def main() -> int:
         if target.exists() and not target.is_dir():
             raise ValueError("Target must be a directory")
         antigravity_model = args.antigravity_planner
-        if antigravity_model is not None and not review_gate.exact_model(
+        if antigravity_model is not None and not providers.exact_model(
             "antigravity", antigravity_model, role="planner"
         ):
             raise ValueError("Choose an exact Antigravity Gemini 4 Neon model ID from agy models.")

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from orca_agent_workflow import task_scope
+from orca_agent_workflow import policy, task_scope
 
 BLOCK = re.compile(r"^```agent-task\n(.*?)\n```$", re.MULTILINE | re.DOTALL)
 STATUS_LINE = re.compile(
@@ -203,7 +203,7 @@ def default_base(root: Path) -> str:
 
 def trusted(root: Path, base: str) -> dict[str, Any]:
     """Manifest fields that pin the policy to a reviewed commit."""
-    _, config = task_scope.base_config(root, base)
+    _, config = policy.base_config(root, base)
     return {"policy_base": base, "sensitive_extra": config.get("sensitive_patterns", [])}
 
 
@@ -216,7 +216,7 @@ def plan_implementer(
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("--base must be a full commit SHA")
     worker = block["implementer"]
-    policy = trusted(root, base)
+    trusted_policy = trusted(root, base)
     read = unique(STANDARDS + [spec] + IMPLEMENTER_CONTEXT + worker["read"])
     data = {
         "version": 3,
@@ -231,7 +231,7 @@ def plan_implementer(
         "commands": {},
         "runtime_read": [],
         "infrastructure": [],
-        **policy,
+        **trusted_policy,
     }
     out = root / ".tmp/agent-tasks" / f"{head}-implementer"
     write_manifest(out, data)
@@ -275,7 +275,7 @@ def plan_reviewer(
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("--base must be a full commit SHA")
     require_approved(root, spec)
-    policy = trusted(root, base)
+    trusted_policy = trusted(root, base)
     evidence = root / ".tmp/agent-reviews" / head
     evidence.mkdir(parents=True, exist_ok=True)
     try:
@@ -291,9 +291,9 @@ def plan_reviewer(
     (evidence / "changed-paths.txt").write_text(
         "\n".join(changed + deleted) + "\n", encoding="utf-8", newline="\n"
     )
-    patterns = task_scope.sensitive_patterns(policy["sensitive_extra"])
-    sensitive = [p for p in changed if task_scope.is_sensitive(p, patterns)] + [
-        f"{p} (deleted)" for p in deleted if task_scope.is_sensitive(p, patterns)
+    patterns = policy.sensitive_patterns(trusted_policy["sensitive_extra"])
+    sensitive = policy.sensitive_paths(changed, patterns) + [
+        f"{p} (deleted)" for p in policy.sensitive_paths(deleted, patterns)
     ]
     (evidence / "sensitive-paths.txt").write_text(
         "\n".join(sensitive) + "\n", encoding="utf-8", newline="\n"
@@ -331,7 +331,7 @@ def plan_reviewer(
         "commands": {},
         "runtime_read": [],
         "infrastructure": [],
-        **policy,
+        **trusted_policy,
     }
     out = root / ".tmp/agent-tasks" / f"{head}-reviewer"
     write_manifest(out, data)
@@ -379,7 +379,7 @@ def main() -> int:
         help="Optional coordinator check summary copied to coordinator-checks.md for reviewers",
     )
     args = parser.parse_args()
-    root = task_scope.project_root().resolve()
+    root = policy.project_root().resolve()
     spec = args.spec
     task_scope.relative(spec)
     block = load_block(root / spec)

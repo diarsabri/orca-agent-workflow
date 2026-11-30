@@ -18,7 +18,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from orca_agent_workflow import task_scope
+from orca_agent_workflow import policy, task_scope
 
 DOCKER = "docker"  # an absolute path on Windows; see main()
 GATE_HOME = posixpath.join("/home", "gate")
@@ -78,7 +78,9 @@ def default_dockerfile(root: Path, commit: str) -> bytes:
 def trusted_config(root: Path, ref: str) -> tuple[dict, dict[str, bytes]]:
     # Freeze ref to a full commit before reading config, Dockerfile or inputs.
     commit = git(root, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
-    _, workflow = task_scope.base_config(root, commit)
+    _, workflow = policy.base_config(
+        root, commit, reader=lambda r, c, p: git(r, "show", f"{c}:{p}")
+    )
     config = dict(workflow.get("gates") or {})
     inputs = config.get("inputs", [])
     if not isinstance(inputs, list):

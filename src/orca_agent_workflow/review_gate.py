@@ -17,23 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from orca_agent_workflow import __version__, task_scope
+from orca_agent_workflow import __version__, providers, task_scope
 
 # Exact, versioned model IDs only; bare aliases (such as "opus", "gpt", "latest",
 # "default", "auto") and shell metacharacters never qualify.
 MODEL_ID = {
-    "claude": re.compile(
-        r"claude-(?:[a-z]+-\d+(?:[.-]\d+)*|\d+(?:[.-]\d+)*-[a-z]+(?:-\d+)*)(?:\[\d+[km]\])?",
-        re.ASCII,
-    ),
-    "codex": re.compile(
-        r"(?:gpt-\d+(?:\.\d+)*[a-z]?|o\d+)(?:-(?!(?:latest|default|auto)\b)[a-z0-9]+)*",
-        re.ASCII,
-    ),
-    "gemini": re.compile(
-        r"gemini-\d+(?:\.\d+)*(?:-(?!(?:latest|default|auto)\b)[a-z0-9]+)+",
-        re.ASCII,
-    ),
+    name: providers.PROVIDERS[name].model_pattern
+    for name in ("claude", "codex", "gemini")
 }
 # Why the planner's provider may also review: the other provider genuinely could not run.
 FALLBACK_REASONS = {"quota_exhausted", "launch_failed", "unqualified", "model_unavailable"}
@@ -68,14 +58,7 @@ IGNORED_ARTIFACT_SUFFIXES = (".pyc", ".pyo")
 
 
 def exact_model(agent: Any, model: Any, *, role: str | None = None) -> bool:
-    if agent == "antigravity":
-        return (
-            role == "planner"
-            and isinstance(model, str)
-            and re.fullmatch(r"gemini-4-neon-(?:low|medium|high|xhigh)", model) is not None
-        )
-    pattern = MODEL_ID.get(agent) if isinstance(agent, str) else None
-    return bool(pattern and isinstance(model, str) and pattern.fullmatch(model))
+    return providers.exact_model(agent, model, role=role)
 
 
 def enabled_reviewers(policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -175,10 +158,16 @@ def validate_review(
     if reviewer.get("fresh_session") is not True:
         errors.append("reviewer must be a fresh session")
     if reviewer.get("agent") == "codex":
+        codex_adapter = providers.get_provider("codex")
+        expected_evidence = (
+            codex_adapter.model_evidence
+            if codex_adapter and codex_adapter.model_evidence
+            else "codex-session-turn-context"
+        )
         # Codex reports no served model; its session file records the client-side turn
         # model. Weaker than a response-level model and documented as such.
-        if reviewer.get("model_evidence") != "codex-session-turn-context":
-            errors.append("Codex reviewer needs codex-session-turn-context model evidence")
+        if reviewer.get("model_evidence") != expected_evidence:
+            errors.append(f"Codex reviewer needs {expected_evidence} model evidence")
         if not re.fullmatch(r"[0-9a-f]{64}", str(reviewer.get("qualification_sha256", ""))):
             errors.append("Codex reviewer needs the qualification digest")
     sensitive = record.get("sensitive_files_reviewed")

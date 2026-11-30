@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from orca_agent_workflow import adoption, check_sync, executables, review_gate, task_scope
+from orca_agent_workflow import adoption, check_sync, executables, providers, task_scope
 
 LAUNCHER = "python3 .agents/workflow.py"
 
@@ -45,18 +45,28 @@ def configuration(root: Path) -> tuple[dict, dict]:
     config = task_scope.load_config((root / task_scope.CONFIG).read_bytes())
     project = config["project"]
     planners = config["roles"].get("planner", [])
+    coordinators = providers.coordinator_agents()
     coordinator = project.get("coordinator") or next(
         (
             p for p in planners
-            if p.get("enabled") is True and p.get("agent") in ("claude", "codex")
+            if isinstance(p, dict)
+            and p.get("enabled") is True
+            and p.get("agent") in coordinators
         ),
         {},
     )
-    if not review_gate.exact_model(coordinator.get("agent"), coordinator.get("model")) or not any(
-        p.get("enabled") is True
-        and p.get("agent") == coordinator.get("agent")
-        and p.get("model") == coordinator.get("model")
-        for p in planners
+    if (
+        not isinstance(coordinator, dict)
+        or not providers.exact_model(
+            coordinator.get("agent"), coordinator.get("model"), role="coordinator"
+        )
+        or not any(
+            isinstance(p, dict)
+            and p.get("enabled") is True
+            and p.get("agent") == coordinator.get("agent")
+            and p.get("model") == coordinator.get("model")
+            for p in planners
+        )
     ):
         raise ValueError(
             "Choose an enabled exact coordinator profile (Claude Code or Codex) in "
@@ -76,8 +86,9 @@ def _resolve_tool(tool: str, root: Path | None) -> str:
         return executables.git_executable(root)
     if tool == "orca":
         return executables.orca_executable(root)
-    if tool == "claude":
-        return executables.claude_executable(root)
+    adapter = providers.get_provider(tool)
+    if adapter is not None:
+        return adapter.resolve_executable(root)
     return executables.host_executable(tool, root)
 
 

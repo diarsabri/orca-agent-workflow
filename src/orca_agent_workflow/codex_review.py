@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from orca_agent_workflow import task_scope
+from orca_agent_workflow import providers, task_scope
 
 CACHE = Path.home() / ".cache/orca-agent-workflow/codex-review"
 QUALIFICATION = Path(".tmp/agent-qualification/codex-reviewer.json")
@@ -48,9 +48,13 @@ def codex_home() -> Path:
 
 
 def codex_binary() -> Path:
-    found = shutil.which("codex")
-    if not found:
-        raise ValueError("Codex CLI is not installed")
+    adapter = providers.get_provider("codex")
+    if adapter is None:
+        raise ValueError("Codex provider adapter is not registered")
+    try:
+        found = adapter.resolve_executable()
+    except FileNotFoundError as exc:
+        raise ValueError("Codex CLI is not installed") from exc
     return Path(found).resolve(strict=True)
 
 
@@ -327,6 +331,8 @@ def run(
     )
     policy = policy.resolve() if policy else None
     require_posix()
+    if not providers.exact_model("codex", model, role="reviewer"):
+        raise ValueError("Codex reviewer requires an exact model ID")
     binary = codex_binary()
     qual = json.loads(qualification.read_text(encoding="utf-8"))
     if (
@@ -433,11 +439,13 @@ def run(
     finally:
         shutil.rmtree(review, ignore_errors=True)
     models = session_models(thread)
+    adapter = providers.get_provider("codex")
     receipt = {
-        "agent": "codex",
+        "agent": adapter.name if adapter else "codex",
         "requested_model": model,
         "session_models": sorted(models),
-        "model_evidence": "codex-session-turn-context",
+        "model_evidence": (adapter.model_evidence if adapter else None)
+        or "codex-session-turn-context",
         "returncode": returncode,
         "grant_ended": ended,
         "thread_id": thread,
