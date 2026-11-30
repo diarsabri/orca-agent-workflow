@@ -170,6 +170,17 @@ def validate_review(
             errors.append(f"Codex reviewer needs {expected_evidence} model evidence")
         if not re.fullmatch(r"[0-9a-f]{64}", str(reviewer.get("qualification_sha256", ""))):
             errors.append("Codex reviewer needs the qualification digest")
+    elif reviewer.get("agent") == "gemini":
+        gemini_adapter = providers.get_provider("gemini")
+        expected_evidence = (
+            gemini_adapter.model_evidence
+            if gemini_adapter and gemini_adapter.model_evidence
+            else "gemini-session-metadata"
+        )
+        if reviewer.get("model_evidence") != expected_evidence:
+            errors.append(f"Gemini reviewer needs {expected_evidence} model evidence")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(reviewer.get("qualification_sha256", ""))):
+            errors.append("Gemini reviewer needs the qualification digest")
     sensitive = record.get("sensitive_files_reviewed")
     if not isinstance(sensitive, list) or not all(isinstance(s, str) for s in sensitive):
         errors.append("sensitive_files_reviewed must be an explicit list, including when empty")
@@ -291,6 +302,73 @@ def claude_receipt_errors(
         errors.append("Claude launch receipt indicates grant ended")
     if "error" in receipt and receipt["error"] not in (None, False, ""):
         errors.append("Claude launch receipt contains an error")
+    return errors
+
+
+def gemini_receipt_errors(
+    receipt: Any, record: dict[str, Any], *, head: str, base: str
+) -> list[str]:
+    """Validate a Gemini launch receipt's JSON structure and recorded fields."""
+    if not isinstance(receipt, dict) or not receipt:
+        return ["Gemini launch receipt must be a non-empty JSON object"]
+    errors: list[str] = []
+    if receipt.get("agent") != "gemini":
+        errors.append("Gemini launch receipt agent mismatch")
+    if receipt.get("role") != "reviewer":
+        errors.append("Gemini launch receipt role must be reviewer")
+    if receipt.get("ok") is not True:
+        errors.append("Gemini launch receipt indicates failure (ok is not true)")
+    rc = receipt.get("returncode")
+    if type(rc) is not int or rc != 0:
+        errors.append("Gemini launch receipt indicates non-zero returncode")
+    if receipt.get("inputs_changed") != []:
+        errors.append("Gemini launch receipt indicates modified review inputs")
+    if "grant_ended" in receipt and receipt["grant_ended"] is not None:
+        errors.append("Gemini launch receipt indicates grant ended")
+    if "status" in receipt:
+        status = receipt["status"]
+        if (
+            not isinstance(status, str)
+            or not status.strip()
+            or status.strip().casefold() in FAILED_RECEIPT_STATUSES
+        ):
+            errors.append("Gemini launch receipt indicates a failed or incomplete status")
+    if receipt.get("head_sha") != head:
+        errors.append("Gemini launch receipt head_sha mismatch")
+    if receipt.get("base_sha") != base:
+        errors.append("Gemini launch receipt base_sha mismatch")
+    reviewer = record.get("reviewer") if isinstance(record.get("reviewer"), dict) else {}
+    requested_model = reviewer.get("requested_model")
+    if (
+        not isinstance(requested_model, str)
+        or not requested_model
+        or receipt.get("model") != requested_model
+    ):
+        errors.append("Gemini launch receipt model mismatch")
+    if (
+        not isinstance(requested_model, str)
+        or not requested_model
+        or receipt.get("effective_model") != requested_model
+    ):
+        errors.append("Gemini launch receipt effective_model mismatch")
+    if "session_models" in receipt and receipt["session_models"] != [requested_model]:
+        errors.append("Gemini launch receipt session_models mismatch")
+    qual_sha = receipt.get("qualification_sha256")
+    if (
+        not isinstance(qual_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", qual_sha)
+        or qual_sha != reviewer.get("qualification_sha256")
+    ):
+        errors.append("Gemini launch receipt qualification_sha256 mismatch")
+    session_id = receipt.get("session_id")
+    if (
+        not isinstance(session_id, str)
+        or not session_id.strip()
+        or session_id != reviewer.get("session_id")
+    ):
+        errors.append("Gemini launch receipt session_id mismatch")
+    if "dispatch_id" in receipt and receipt["dispatch_id"] != reviewer.get("dispatch_id"):
+        errors.append("Gemini launch receipt dispatch_id mismatch")
     return errors
 
 
@@ -528,6 +606,19 @@ def main() -> int:
                     or receipt.get("inputs_changed") != []
                 ):
                     errors.append("Codex record does not match its launch receipt")
+            elif (
+                reviewer.get("agent") == "gemini"
+                and args.launch_receipt.is_file()
+                and args.launch_receipt.stat().st_size
+            ):
+                try:
+                    receipt = json.loads(args.launch_receipt.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    errors.append("Gemini launch receipt is not valid JSON")
+                else:
+                    errors.extend(
+                        gemini_receipt_errors(receipt, record, head=args.head, base=args.base)
+                    )
     except (OSError, ValueError, KeyError, TypeError):
         print("review-gate: BLOCKED (missing or invalid local evidence/policy)", file=sys.stderr)
         return 1

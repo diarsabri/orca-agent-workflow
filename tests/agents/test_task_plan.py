@@ -365,6 +365,275 @@ class TaskPlanTests(unittest.TestCase):
             self.assertIn(path, changed_paths)
             self.assertIn(path, diff)
 
+    def test_existing_file_list_spec_defaults_to_file_broker(self):
+        block = task_plan.load_block(self.root / "specs/example.md")
+        self.assertEqual(block["confinement"], "file-broker")
+        out = task_plan.plan_implementer(self.root, "specs/example.md", block, 1, self.base)
+        data = json.loads((out / "scope.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["confinement"], "file-broker")
+        self.assertTrue(data["intent"]["has_file_scope"])
+        self.assertEqual(data["intent"]["title"], "Example")
+        brief = (out / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("Confinement: file-broker", brief)
+        self.assertIn("existing ones are readable too", brief)
+
+    def test_parse_intent_spec_extracts_sections_and_variants(self):
+        intent_spec = """---
+title: "Retry HTTP client safely"
+status: approved
+---
+# Fallback Heading
+
+## Goal
+Add bounded exponential backoff for transient 5xx responses.
+
+## Non-negotiable invariants
+- Never retry non-idempotent POST requests without an idempotency key.
+- Keep default timeout under 10 seconds.
+
+## Acceptance criteria
+- [x] Retries 502/503 up to 3 times with jitter.
+- [ ] Surfaces original status code on final failure.
+
+## Out of scope
+- Changing authentication headers
+- Rewriting connection pooling
+"""
+        spec_path = self.root / "specs/intent.md"
+        spec_path.write_text(intent_spec, encoding="utf-8")
+        parsed = task_plan.parse_intent_spec(spec_path)
+        self.assertEqual(parsed["title"], "Retry HTTP client safely")
+        self.assertEqual(
+            parsed["goal"],
+            "Add bounded exponential backoff for transient 5xx responses.",
+        )
+        self.assertEqual(
+            parsed["invariants"],
+            [
+                "Never retry non-idempotent POST requests without an idempotency key.",
+                "Keep default timeout under 10 seconds.",
+            ],
+        )
+        self.assertEqual(
+            parsed["acceptance"],
+            [
+                "Retries 502/503 up to 3 times with jitter.",
+                "Surfaces original status code on final failure.",
+            ],
+        )
+        self.assertEqual(
+            parsed["out_of_scope"],
+            ["Changing authentication headers", "Rewriting connection pooling"],
+        )
+        self.assertFalse(parsed["has_file_scope"])
+
+        # Legacy ## Goal and acceptance + # Heading fallback when frontmatter has no title.
+        legacy_spec = """---
+status: approved
+---
+# Legacy Title
+
+## Goal and acceptance
+Preserve CLI output format for existing callers.
+
+- Output stays valid JSON.
+- Exit code is 0 on success.
+"""
+        legacy_path = self.root / "specs/legacy.md"
+        legacy_path.write_text(legacy_spec, encoding="utf-8")
+        legacy_parsed = task_plan.parse_intent_spec(legacy_path)
+        self.assertEqual(legacy_parsed["title"], "Legacy Title")
+        self.assertEqual(
+            legacy_parsed["goal"], "Preserve CLI output format for existing callers."
+        )
+        self.assertEqual(
+            legacy_parsed["acceptance"],
+            ["Output stays valid JSON.", "Exit code is 0 on success."],
+        )
+        self.assertEqual(legacy_parsed["invariants"], [])
+        self.assertEqual(legacy_parsed["out_of_scope"], [])
+        self.assertFalse(legacy_parsed["has_file_scope"])
+
+    def test_lightweight_intent_spec_without_agent_task_block_works_end_to_end(self):
+        intent_spec = """---
+title: Lightweight intent spec
+status: approved
+---
+# Lightweight intent spec
+
+## Goal
+Add a pure helper for computing checksums.
+
+## Invariants
+- Never mutate caller-supplied byte buffers.
+- Keep Python 3.11+ stdlib-only compatibility.
+
+## Acceptance criteria
+- Helper returns lowercase hex SHA-256 digests.
+- Unit tests cover empty and multi-chunk payloads.
+
+## Out of scope
+- CLI flag changes
+"""
+        spec_path = self.root / "specs/lightweight.md"
+        spec_path.write_text(intent_spec, encoding="utf-8")
+        self.git("add", "specs/lightweight.md")
+        self.commit("add lightweight spec")
+
+        # load_block(required=True) keeps strict backward compatibility.
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            task_plan.load_block(spec_path)
+
+        # load_block(required=False) synthesizes a clean sandbox default.
+        block = task_plan.load_block(spec_path, required=False)
+        self.assertEqual(
+            block,
+            {
+                "tier": "light",
+                "confinement": "sandbox",
+                "implementer": {"read": [], "write": [], "sensitive": []},
+                "review": {"read": []},
+            },
+        )
+
+        # plan_implementer defaults to sandbox and embeds intent & invariants in manifest & brief.
+        impl_out = task_plan.plan_implementer(
+            self.root, "specs/lightweight.md", block, 1, self.base
+        )
+        impl_data = json.loads((impl_out / "scope.json").read_text(encoding="utf-8"))
+        self.assertEqual(impl_data["confinement"], "sandbox")
+        self.assertEqual(impl_data["write"], [])
+        self.assertEqual(impl_data["intent"]["title"], "Lightweight intent spec")
+        self.assertEqual(
+            impl_data["intent"]["invariants"],
+            [
+                "Never mutate caller-supplied byte buffers.",
+                "Keep Python 3.11+ stdlib-only compatibility.",
+            ],
+        )
+        self.assertFalse(impl_data["intent"]["has_file_scope"])
+        impl_brief = (impl_out / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("Confinement: sandbox", impl_brief)
+        self.assertIn("Never mutate caller-supplied byte buffers.", impl_brief)
+        self.assertIn("Helper returns lowercase hex SHA-256 digests.", impl_brief)
+        self.assertIn("CLI flag changes", impl_brief)
+
+        # Simulate implementation commit and run plan_reviewer with no agent-task block.
+        (self.root / "docs/checksum.md").write_text("checksum helper\n", encoding="utf-8")
+        self.git("add", "docs/checksum.md")
+        self.commit("implement checksum")
+
+        rev_out = task_plan.plan_reviewer(
+            self.root, "specs/lightweight.md", None, 1, self.base
+        )
+        rev_data = json.loads((rev_out / "scope.json").read_text(encoding="utf-8"))
+        self.assertEqual(rev_data["confinement"], "sandbox")
+        self.assertEqual(
+            rev_data["intent"]["invariants"],
+            [
+                "Never mutate caller-supplied byte buffers.",
+                "Keep Python 3.11+ stdlib-only compatibility.",
+            ],
+        )
+        self.assertIn("docs/checksum.md", rev_data["read"])
+        rev_brief = (rev_out / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("Audit the diff directly against every spec invariant", rev_brief)
+        self.assertIn("Never mutate caller-supplied byte buffers.", rev_brief)
+        self.assertIn("Helper returns lowercase hex SHA-256 digests.", rev_brief)
+
+    def test_cli_confinement_auto_and_explicit_override(self):
+        intent_spec = """---
+title: CLI confinement test
+status: approved
+---
+## Goal
+Verify CLI confinement flag.
+
+## Invariants
+- Preserve deterministic output.
+"""
+        (self.root / "specs/cli-intent.md").write_text(intent_spec, encoding="utf-8")
+        self.git("add", "specs/cli-intent.md")
+        self.commit("add cli intent spec")
+
+        runtime_src = os.environ.get("ORCA_AGENT_WORKFLOW_RUNTIME") or str(
+            Path(__file__).resolve().parents[2] / "src"
+        )
+        cli_env = {**os.environ, "PYTHONPATH": runtime_src}
+
+        # 1. Lightweight spec defaults to sandbox via CLI.
+        out_buf = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "orca_agent_workflow.task_plan",
+                "--spec",
+                "specs/cli-intent.md",
+                "--role",
+                "implementer",
+                "--base",
+                self.base,
+            ],
+            cwd=self.root,
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(out_buf.returncode, 0, out_buf.stderr)
+        payload = json.loads(out_buf.stdout)
+        self.assertEqual(payload["confinement"], "sandbox")
+        manifest = json.loads(Path(payload["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["confinement"], "sandbox")
+
+        # 2. Explicit --confinement sandbox overrides a file-list spec.
+        override_buf = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "orca_agent_workflow.task_plan",
+                "--spec",
+                "specs/example.md",
+                "--role",
+                "implementer",
+                "--base",
+                self.base,
+                "--confinement",
+                "sandbox",
+            ],
+            cwd=self.root,
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(override_buf.returncode, 0, override_buf.stderr)
+        override_payload = json.loads(override_buf.stdout)
+        self.assertEqual(override_payload["confinement"], "sandbox")
+
+        # 3. File-list spec without --confinement defaults to file-broker.
+        default_buf = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "orca_agent_workflow.task_plan",
+                "--spec",
+                "specs/example.md",
+                "--role",
+                "implementer",
+                "--base",
+                self.base,
+            ],
+            cwd=self.root,
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(default_buf.returncode, 0, default_buf.stderr)
+        default_payload = json.loads(default_buf.stdout)
+        self.assertEqual(default_payload["confinement"], "file-broker")
+
 
 if __name__ == "__main__":
     unittest.main()

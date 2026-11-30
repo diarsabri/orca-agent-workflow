@@ -26,6 +26,9 @@ def check(root: Path) -> list[str]:
             problems.append("runtime must pin an orca-agent-workflow version")
         elif pinned != __version__:
             problems.append(f"Runtime {__version__} differs from the pinned {pinned}")
+        install_mode = config["runtime"].get("install_mode", "full")
+        if install_mode not in ("full", "minimal"):
+            problems.append('runtime.install_mode must be "full" or "minimal"')
         checks = config["project"].get("checks", [])
         if not isinstance(checks, list) or any(
             not isinstance(command, str) or not command.strip() for command in checks
@@ -74,6 +77,23 @@ def check(root: Path) -> list[str]:
                     problems.append(f"Enabled {role} requires an exact model ID")
                 if role == "implementer" and adapter is None:
                     problems.append("Only the qualified Claude file-only implementer is supported")
+        if install_mode == "minimal":
+            agents_md = root / "AGENTS.md"
+            if not agents_md.is_file():
+                problems.append("Missing workflow file: AGENTS.md")
+            else:
+                agents_text = _read_text(agents_md)
+                if agents_text is None or (
+                    ".agents/workflow.json" not in agents_text
+                    and "orca-agent-workflow" not in agents_text
+                ):
+                    problems.append(
+                        "AGENTS.md must reference the workflow contract "
+                        "(.agents/workflow.json or orca-agent-workflow)"
+                    )
+            return problems
+        if install_mode != "full":
+            return problems
         skills = (
             "start-task",
             "spec-and-delegate",
@@ -125,11 +145,21 @@ def check(root: Path) -> list[str]:
 
 
 def main() -> int:
-    problems = check(task_scope.project_folder())
+    root = task_scope.project_folder()
+    problems = check(root)
     for problem in problems:
         print("workflow-check: " + problem, file=sys.stderr)
     if not problems:
-        print("workflow-check: OK (shared contract, roles, and thin adapters)")
+        mode = "full"
+        try:
+            config = task_scope.load_config((root / task_scope.CONFIG).read_bytes())
+            mode = config["runtime"].get("install_mode", "full")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if mode == "minimal":
+            print("workflow-check: OK (minimal mode: shared contract and roles)")
+        else:
+            print("workflow-check: OK (shared contract, roles, and thin adapters)")
     return int(bool(problems))
 
 

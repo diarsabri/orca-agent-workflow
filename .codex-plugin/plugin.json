@@ -1,0 +1,32 @@
+{
+  "name": "orca-agent-workflow",
+  "version": "0.2.1",
+  "description": "Guardrails for running AI coding agents on code that matters: scoped workers, independent review and isolated checks, coordinated through Orca.",
+  "author": {
+    "name": "diarsabri",
+    "url": "https://github.com/diarsabri"
+  },
+  "homepage": "https://github.com/diarsabri/orca-agent-workflow",
+  "repository": "https://github.com/diarsabri/orca-agent-workflow",
+  "license": "MIT",
+  "keywords": [
+    "orca",
+    "agent-workflow",
+    "code-review",
+    "scoped-workers",
+    "guardrails"
+  ],
+  "skills": [
+    "./.agents/skills/start-task",
+    "./.agents/skills/spec-and-delegate",
+    "./.agents/skills/review-pr",
+    "./.agents/skills/project-handoff",
+    "./.agents/skills/session-recover",
+    "./skills/setup-orca-workflow"
+  ],
+  "interface": {
+    "displayName": "Orca Agent Workflow",
+    "shortDescription": "Scoped workers, independent review, and isolated quality gates coordinated through Orca.",
+    "category": "Developer Tools"
+  }
+}

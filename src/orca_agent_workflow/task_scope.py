@@ -578,9 +578,11 @@ class Scope:
             "policy_base",
             "sensitive_extra",
         }
+        optional_fields = {"confinement", "intent"}
         if (
             not isinstance(d, dict)
-            or set(d) != fields
+            or not fields.issubset(set(d))
+            or not set(d).issubset(fields | optional_fields)
             or type(d["version"]) is not int
             or d["version"] != 3
         ):

@@ -73,9 +73,9 @@ your-repo/
     └── skills/                      # 5 thin Claude discovery wrappers pointing to .agents/skills/
 ```
 
-**Optional flags:** `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+58 files) so you don't need `uvx` or PyPI at run time.
+**Optional flags:** `--minimal` installs only **3 paths** (`.agents/workflow.json`, `AGENTS.md`, `.gitignore`) for per-user plugin/skill installs (`.claude-plugin/` and `.codex-plugin/`), `--opencode` adds 5 OpenCode command adapters (`.opencode/commands/`), `--pre-push-hook` adds `.githooks/pre-push` (opt-in protected-branch guard), and `--vendor` copies the Python runtime into `.agents/runtime/` (+60 files) so you don't need `uvx` or PyPI at run time.
 
-See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 14 `.agents/workflow.py` commands.
+See [installed files & CLI reference](docs/installed-files.md) for a file-by-file breakdown and all 16 `.agents/workflow.py` commands.
 
 ---
 
@@ -144,8 +144,8 @@ Model calls: 0. Independent model review: not run.
 | Surface | Status | Notes |
 | --- | --- | --- |
 | **Planner / Coordinator** | Claude Code or Codex | Configured in `.agents/workflow.json` with exact model IDs. Opt-in experimental Gemini 4 Neon planner via Antigravity (`agy`). |
-| **Scoped Implementer** | Claude Code only (experimental) | File-only MCP broker; Codex implementation remains disabled until native confinement is verified. |
-| **Independent Reviewer** | Claude Code (default) or Codex (opt-in) | Codex review starts disabled until local `codex-review qualify` passes (macOS/Linux only). |
+| **Implementer** | Sandboxed native worker (`sandbox-worker`) or Claude file-only broker | Lightweight Intent & Invariant specs run via `sandbox-worker` (scrubbed env, full test loop); opt-in `--confinement file-broker` uses the Claude MCP broker. |
+| **Independent Reviewer** | Claude Code, Codex (opt-in), or Gemini CLI (opt-in) | Codex (`codex-review qualify`, macOS/Linux) and Gemini CLI (`gemini-review qualify`, macOS/Linux/Windows) unlock cross-family review. |
 | **OpenCode** | Setup & shared instructions | Confined worker dispatch is not qualified. |
 | **Checks & OS** | macOS, Linux, Windows (native) | Docker runs offline gates (starter image is Python stdlib + Git + `make`); `native-check` supports Apple/Xcode host tests on macOS. |
 

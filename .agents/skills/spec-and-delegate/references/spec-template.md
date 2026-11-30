@@ -3,12 +3,46 @@ title: Describe the intended change
 status: draft
 ---
 
-# Task brief
+# Task spec
+
+## Goal
+
+Describe the user-facing intent, observable behavior, and exact inputs/outputs.
+
+## Invariants
+
+- Record non-negotiable properties the implementation must preserve (compatibility,
+  security boundaries, data integrity, or architectural rules).
+
+## Acceptance criteria
+
+- List concrete, verifiable outcomes and how success will be checked.
+
+## Out of scope
+
+- Record explicit task boundaries and decisions the worker must not expand.
 
 ## Routing
 
-Record the exact enabled implementer and independent reviewer profiles selected
-from `.agents/workflow.json`, and the coordinator/project worktree.
+Record the planner and the exact enabled implementer and independent reviewer profiles
+selected from `.agents/workflow.json`, plus the coordinator/project worktree.
+
+## Sensitive files
+
+None. If the task must modify gate, build, or deploy inputs, list each file in backticks
+with its reason (required for full-tier file-broker tasks and audited in sandbox receipts).
+
+## Verification and operational permissions
+
+List actual coordinator gate commands, trusted dependencies, and expected outputs.
+Infrastructure/network/credentials/service operations: none unless separately approved
+with an exact target, action, purpose, and expiry. Workers get none.
+
+## Optional: file-broker scope (only required for `--confinement file-broker`)
+
+Omit this block for lightweight Intent & Invariant specs executed with sandboxed native
+workers (`--confinement sandbox` / `sandbox-worker`). Include an exact `agent-task`
+file-list block only when opting into the file-only MCP broker (`--confinement file-broker`):
 
 ```agent-task
 {
@@ -17,30 +51,3 @@ from `.agents/workflow.json`, and the coordinator/project worktree.
   "review": {"read": []}
 }
 ```
-
-## Goal and acceptance
-
-Describe observable behavior, exact inputs/outputs and how success will be checked.
-
-## Context
-
-List exact files the worker/reviewer should read; they cannot list directories.
-
-## Changes and scope
-
-List exact file changes. Workers create/overwrite approved files only. Assign
-directory creation, renames, deletions and command execution to the coordinator.
-
-## Sensitive files
-
-None. For a full-tier task, replace this with each sensitive file and its reason.
-
-## Verification and operational permissions
-
-List actual coordinator gate commands, trusted dependencies and expected outputs.
-Infrastructure/network/credentials/service operations: none unless separately
-approved with an exact target, action, purpose and expiry. Workers get none.
-
-## Out of scope
-
-Record explicit task boundaries and decisions the worker must not expand.

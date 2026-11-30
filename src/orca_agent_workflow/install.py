@@ -32,6 +32,58 @@ RUNTIME = ".agents/runtime/orca_agent_workflow"
 MERGE_FOLDER = ".tmp/orca-agent-workflow/merge"
 KIT_DOCS = "https://github.com/diarsabri/orca-agent-workflow/blob/"
 REPOSITORY_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+", re.ASCII)
+MINIMAL_PATHS = (task_scope.CONFIG, ".gitignore", "AGENTS.md")
+MINIMAL_GITIGNORE = b"# Orca agent workflow\n.tmp/\n"
+PLUGIN_HINTS = {
+    "claude": [
+        "claude plugin marketplace add diarsabri/orca-agent-workflow",
+        "claude plugin install orca-agent-workflow@orca-agent-workflow",
+    ],
+    "codex": "Install the Codex plugin from diarsabri/orca-agent-workflow (.codex-plugin/plugin.json) or via npx skills",
+    "skills": "npx skills add diarsabri/orca-agent-workflow",
+}
+
+
+def render_minimal_agents_md(version: str = __version__) -> bytes:
+    """Compact shared agent contract for minimal-footprint repositories."""
+    docs_url = f"{KIT_DOCS}v{version}/"
+    cli = f"uvx orca-agent-workflow@{version}"
+    lines = [
+        "# Shared agent contract",
+        "",
+        "Read `.agents/workflow.json` for this project's identity, verification commands, and role policy.",
+        'This repository uses the minimal Orca Agent Workflow layout (`install_mode: "minimal"`).',
+        f"Run workflow commands through `{cli}` and install workflow skills per user via",
+        "the Claude/Codex plugin or `npx skills add diarsabri/orca-agent-workflow`.",
+        f"Workflow reference: {docs_url}docs/architecture.md",
+        "",
+        "## Default task routing",
+        "",
+        "Honor an explicit worker/reviewer assignment, scoped manifest, or Task/Dispatch IDs",
+        "first; those sessions stay in their assigned role and never start nested orchestration.",
+        "Otherwise, use the current session as coordinator. For substantive implementation",
+        "requests (features, substantial fixes, refactors), follow the installed `start-task`",
+        "skill automatically; continue existing tasks in place rather than opening a new worktree",
+        "on every message. Answer questions, read-only investigations, and small low-risk edits",
+        "directly under the boundaries below.",
+        "",
+        "## Shared boundaries",
+        "",
+        "- Inspect Git status and preserve existing work before editing. Use feature branches,",
+        "  commit only scoped changes, and push only when authorized; PR merges belong to the user.",
+        "- A cold implementation worker requires an explicitly user-approved, committed spec under",
+        "  `specs/` first. Workers read/write only approved files through the probed scoped broker",
+        "  with no shell, network, commits, or recursive delegation.",
+        "- Resolve roles from `.agents/workflow.json` and run project checks through the isolated",
+        f"  gate runner (`{cli} gate`). Meaningful delegated changes require a fresh independent",
+        f"  review (`{cli} review`), preferring a reviewer provider different from the planner's.",
+        "- Keep credentials, provider state, raw transcripts, and ignored review evidence (`.tmp/`)",
+        "  out of Git. Keep living docs aligned with behavior and report verification limits.",
+        "",
+        "Run this project's configured checks from `.agents/workflow.json`. For workflow-only",
+        f"changes, run `{cli} check`.",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def destination(stored: str) -> str:
@@ -216,6 +268,8 @@ def render_config(target: Path, args: argparse.Namespace) -> bytes:
             "agent": "antigravity", "model": antigravity_planner, "enabled": True,
         })
     config["runtime"]["version"] = __version__
+    if getattr(args, "minimal", False):
+        config["runtime"]["install_mode"] = "minimal"
     config["project"] = {
         "name": name,
         "repository": repository,
@@ -268,14 +322,36 @@ def safe_path(root: Path, name: str) -> Path:
 
 def plan(target: Path, args: argparse.Namespace, config: bytes | None = None) -> list[dict]:
     """Every managed file's action; `config` supplies a new project's workflow.json."""
-    optional = tuple(
-        g for g, on in (("opencode", args.opencode), ("pre-push-hook", args.pre_push_hook)) if on
-    )
-    files = template_files(optional)
-    if args.vendor:
-        files.update(runtime_files())
+    minimal = bool(getattr(args, "minimal", False))
+    opencode = bool(getattr(args, "opencode", False))
+    pre_push_hook = bool(getattr(args, "pre_push_hook", False))
+    vendor = bool(getattr(args, "vendor", False))
+    if minimal:
+        incompatible = [
+            flag
+            for flag, on in (
+                ("--vendor", vendor),
+                ("--opencode", opencode),
+                ("--pre-push-hook", pre_push_hook),
+            )
+            if on
+        ]
+        if incompatible:
+            raise ValueError(
+                f"--minimal cannot be combined with {', '.join(incompatible)}; "
+                "minimal mode only manages .agents/workflow.json, AGENTS.md, and .gitignore"
+            )
+        entries: list[tuple[str, Path | None]] = [(name, None) for name in MINIMAL_PATHS]
+    else:
+        optional = tuple(
+            g for g, on in (("opencode", opencode), ("pre-push-hook", pre_push_hook)) if on
+        )
+        files = template_files(optional)
+        if vendor:
+            files.update(runtime_files())
+        entries = list(files.items())
     operations = []
-    for relative, source in files.items():
+    for relative, source in entries:
         path = safe_path(target, relative)
         if path.exists() and not path.is_file():
             raise ValueError(f"Expected a regular file: {relative}")
@@ -287,7 +363,12 @@ def plan(target: Path, args: argparse.Namespace, config: bytes | None = None) ->
                 operations.append({"path": relative, "action": note, "data": original})
                 continue
             data = config if config is not None else render_config(target, args)
+        elif minimal and relative == "AGENTS.md":
+            data = render_minimal_agents_md()
+        elif minimal and relative == ".gitignore":
+            data = MINIMAL_GITIGNORE
         else:
+            assert source is not None
             data = proposed(relative, source)
         if original == data:
             action = "unchanged"
@@ -368,6 +449,11 @@ def main() -> int:
     parser.add_argument(
         "--vendor", action="store_true", help="Copy the runtime into .agents/runtime/"
     )
+    parser.add_argument(
+        "--minimal",
+        action="store_true",
+        help="Install minimal footprint (.agents/workflow.json, AGENTS.md, .gitignore) for per-user plugin skills",
+    )
     args = parser.parse_args()
     try:
         if sys.version_info < (3, 11):
@@ -390,6 +476,26 @@ def main() -> int:
         if config_bytes is None:
             raise ValueError(f"Install plan did not produce {task_scope.CONFIG}")
         config = task_scope.load_config(config_bytes)
+        if args.minimal:
+            next_step = (
+                (
+                    f"Review and commit the files, merge the listed ones by hand (candidates in "
+                    f"{MERGE_FOLDER}/), install workflow skills per user (see plugin_hints), "
+                    f"then run: uvx orca-agent-workflow@{__version__} check"
+                    if merges
+                    else "Review and commit the files, install workflow skills per user "
+                    f"(see plugin_hints), then run: uvx orca-agent-workflow@{__version__} check"
+                )
+                if args.apply
+                else "Nothing written. Re-run with --minimal --apply to install."
+            )
+        else:
+            next_step = (
+                "Review and commit the files, merge the listed ones by hand (candidates in "
+                f"{MERGE_FOLDER}/), then run: python3 .agents/workflow.py check"
+                if args.apply
+                else "Nothing written. Re-run with --apply to install."
+            )
         report = {
             "target": str(target),
             "version": __version__,
@@ -399,13 +505,11 @@ def main() -> int:
             "files": [{"path": op["path"], "action": op["action"]} for op in operations],
             "requires_merge": merges,
             "executable": [op["path"] for op in operations if op.get("executable")],
-            "next": (
-                "Review and commit the files, merge the listed ones by hand (candidates in "
-                f"{MERGE_FOLDER}/), then run: python3 .agents/workflow.py check"
-                if args.apply
-                else "Nothing written. Re-run with --apply to install."
-            ),
+            "next": next_step,
         }
+        if args.minimal:
+            report["install_mode"] = "minimal"
+            report["plugin_hints"] = PLUGIN_HINTS
         if antigravity_model is not None:
             planners = review_gate.enabled_profiles(task_scope.roles_policy(config), "planner")
             enabled = any(
