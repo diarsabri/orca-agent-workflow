@@ -22,6 +22,7 @@ from typing import Any
 from orca_agent_workflow import (
     __version__,
     codex_review,
+    gemini_review,
     install,
     policy,
     providers,
@@ -34,7 +35,8 @@ DIFF_FLAGS = ("--no-renames", "--no-ext-diff", "--no-textconv")
 DEFAULT_TIMEOUT = 900
 DEFAULT_CLAUDE_REVIEWER_MODEL = "claude-opus-5-5"
 DEFAULT_CODEX_REVIEWER_MODEL = "gpt-6.1-sol"
-SUPPORTED_RUNNERS = ("claude", "codex")
+DEFAULT_GEMINI_REVIEWER_MODEL = "gemini-2.5-pro"
+SUPPORTED_RUNNERS = ("claude", "codex", "gemini")
 VALID_VERDICTS = ("pass", "changes_requested", "blocked")
 
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
@@ -244,7 +246,7 @@ def resolve_policy_and_roles(
         reviewer_profiles: list[dict[str, Any]] = [
             {"agent": reviewer["agent"], "model": reviewer["model"], "enabled": True}
         ]
-        if qualification is not None and reviewer["agent"] != "codex":
+        if qualification is not None and reviewer["agent"] not in ("codex", "gemini"):
             reviewer_profiles.append(
                 {"agent": "codex", "model": DEFAULT_CODEX_REVIEWER_MODEL, "enabled": True}
             )
@@ -555,6 +557,23 @@ def _command_preview(
             "--qualification",
             str(qual),
         ]
+    if reviewer_agent == "gemini":
+        qual = qualification if qualification is not None else (root / gemini_review.QUALIFICATION)
+        return [
+            "orca-agent-workflow",
+            "gemini-review",
+            "run",
+            "--manifest",
+            str(out / "scope.json"),
+            "--brief",
+            str(out / "brief.md"),
+            "--model",
+            reviewer_model,
+            "--out",
+            str(out / "gemini-run"),
+            "--qualification",
+            str(qual),
+        ]
     raise ValueError(f"Unsupported standalone reviewer provider: {reviewer_agent!r}")
 
 
@@ -644,23 +663,21 @@ def _run_claude_reviewer(
     return report_path, receipt_path, receipt
 
 
-def _run_codex_reviewer(
+def _prepare_scoped_reviewer_inputs(
     root: Path,
     *,
+    provider_label: str,
     out: Path,
-    model: str,
     base_sha: str,
     head_sha: str,
     prompt: str,
     evidence: dict[str, Any],
     extra_sensitive_patterns: list[str],
-    policy_path: Path | None,
-    qualification: Path,
-) -> tuple[Path, Path, dict[str, Any]]:
+) -> tuple[Path, Path]:
     current_head = resolve_commit(root, "HEAD")
     if current_head != head_sha:
         raise ValueError(
-            "Codex reviewer requires --head to match the current checkout HEAD "
+            f"{provider_label} reviewer requires --head to match the current checkout HEAD "
             f"(HEAD is {current_head}, requested {head_sha})"
         )
 
@@ -709,6 +726,32 @@ def _run_codex_reviewer(
     manifest_path = task_plan.write_manifest(out, manifest_data)
     brief_path = out / "brief.md"
     brief_path.write_text(prompt, encoding="utf-8", newline="\n")
+    return manifest_path, brief_path
+
+
+def _run_codex_reviewer(
+    root: Path,
+    *,
+    out: Path,
+    model: str,
+    base_sha: str,
+    head_sha: str,
+    prompt: str,
+    evidence: dict[str, Any],
+    extra_sensitive_patterns: list[str],
+    policy_path: Path | None,
+    qualification: Path,
+) -> tuple[Path, Path, dict[str, Any]]:
+    manifest_path, brief_path = _prepare_scoped_reviewer_inputs(
+        root,
+        provider_label="Codex",
+        out=out,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        prompt=prompt,
+        evidence=evidence,
+        extra_sensitive_patterns=extra_sensitive_patterns,
+    )
 
     codex_out = out / f"codex-run-{uuid.uuid4().hex[:8]}"
     run_error: str | None = None
@@ -743,6 +786,77 @@ def _run_codex_reviewer(
     codex_receipt_file = codex_out / "launch.json"
     if codex_receipt_file.is_file():
         shutil.copyfile(codex_receipt_file, receipt_path)
+    else:
+        task_scope.atomic_json(receipt_path, receipt)
+
+    return report_path, receipt_path, receipt
+
+
+def _run_gemini_reviewer(
+    root: Path,
+    *,
+    out: Path,
+    model: str,
+    base_sha: str,
+    head_sha: str,
+    prompt: str,
+    evidence: dict[str, Any],
+    extra_sensitive_patterns: list[str],
+    policy_path: Path | None,
+    qualification: Path,
+    timeout: int,
+) -> tuple[Path, Path, dict[str, Any]]:
+    manifest_path, brief_path = _prepare_scoped_reviewer_inputs(
+        root,
+        provider_label="Gemini",
+        out=out,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        prompt=prompt,
+        evidence=evidence,
+        extra_sensitive_patterns=extra_sensitive_patterns,
+    )
+
+    gemini_out = out / f"gemini-run-{uuid.uuid4().hex[:8]}"
+    run_error: str | None = None
+    try:
+        receipt = gemini_review.run(
+            manifest_path,
+            brief_path,
+            gemini_out,
+            qualification,
+            model,
+            policy=policy_path,
+            timeout=timeout,
+            base_sha=base_sha,
+        )
+    except ValueError as exc:
+        run_error = str(exc)
+        gemini_receipt_file = gemini_out / "launch.json"
+        if gemini_receipt_file.is_file():
+            receipt = json.loads(gemini_receipt_file.read_text(encoding="utf-8"))
+        else:
+            raise
+
+    report_path = out / "report.md"
+    gemini_report = gemini_out / "report.md"
+    if gemini_report.is_file():
+        shutil.copyfile(gemini_report, report_path)
+    else:
+        report_path.write_text(
+            f"(Gemini review failed: {run_error or 'missing report.md'})\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    gemini_session = gemini_out / "session.json"
+    if gemini_session.is_file():
+        shutil.copyfile(gemini_session, out / "session.json")
+
+    receipt_path = out / "launch.json"
+    gemini_receipt_file = gemini_out / "launch.json"
+    if gemini_receipt_file.is_file():
+        shutil.copyfile(gemini_receipt_file, receipt_path)
     else:
         task_scope.atomic_json(receipt_path, receipt)
 
@@ -888,6 +1002,14 @@ def _receipt_succeeded(agent: str, receipt: dict[str, Any]) -> bool:
             and receipt.get("grant_ended") is None
             and receipt.get("inputs_changed") == []
         )
+    if agent == "gemini":
+        return (
+            receipt.get("ok") is True
+            and type(receipt.get("returncode")) is int
+            and receipt.get("returncode") == 0
+            and receipt.get("grant_ended") is None
+            and receipt.get("inputs_changed") == []
+        )
     return False
 
 
@@ -937,6 +1059,19 @@ def assemble_and_validate_review(
             "fresh_session": True,
             "model_evidence": (adapter.model_evidence if adapter else None)
             or "claude-launch-receipt",
+        }
+    elif reviewer_agent == "gemini":
+        reviewer_record = {
+            "agent": "gemini",
+            "requested_model": reviewer_model,
+            "effective_model": receipt.get("effective_model"),
+            "session_id": receipt.get("session_id"),
+            "dispatch_id": receipt.get("dispatch_id"),
+            "fresh_session": True,
+            "model_evidence": receipt.get("model_evidence")
+            or (adapter.model_evidence if adapter else None)
+            or "gemini-session-metadata",
+            "qualification_sha256": receipt.get("qualification_sha256"),
         }
     else:
         session_models = receipt.get("session_models")
@@ -1002,6 +1137,10 @@ def assemble_and_validate_review(
         )
     elif reviewer_agent == "codex":
         errors.extend(_codex_receipt_errors(receipt, record, head=head_sha))
+    elif reviewer_agent == "gemini":
+        errors.extend(
+            review_gate.gemini_receipt_errors(receipt, record, head=head_sha, base=base_sha)
+        )
 
     expected_sensitive = {
         line
@@ -1131,7 +1270,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--qualification",
         type=Path,
-        help="Path to Codex reviewer qualification JSON (required when reviewer is codex)",
+        help="Path to Codex or Gemini reviewer qualification JSON "
+        "(required when reviewer is codex or gemini)",
     )
     parser.add_argument(
         "--timeout",
@@ -1240,6 +1380,11 @@ def run_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "Codex reviewer requires --qualification <path> "
             "(run 'orca-agent-workflow codex-review qualify' first)"
         )
+    if resolved["reviewer"]["agent"] == "gemini" and qualification_path is None:
+        raise ValueError(
+            "Gemini reviewer requires --qualification <path> "
+            "(run 'orca-agent-workflow gemini-review qualify' first)"
+        )
 
     written = write_frozen_evidence(
         out,
@@ -1282,6 +1427,22 @@ def run_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             base_sha=base_sha,
             head_sha=head_sha,
             prompt=prompt,
+            timeout=args.timeout,
+        )
+    elif reviewer_agent == "gemini":
+        assert qualification_path is not None
+        policy_path = written.get("standalone_policy")
+        report_path, receipt_path, receipt = _run_gemini_reviewer(
+            root,
+            out=out,
+            model=reviewer_model,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            prompt=prompt,
+            evidence=evidence,
+            extra_sensitive_patterns=resolved["extra_sensitive_patterns"],
+            policy_path=policy_path,
+            qualification=qualification_path,
             timeout=args.timeout,
         )
     else:

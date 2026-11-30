@@ -10,6 +10,8 @@ The original workflow was exercised in an internal macOS pilot. This public kit 
 | **Antigravity planner (Gemini 4 Neon)** | Experimental, opt-in, planner role only; manual plan-mode handoff | Sign in to the official `agy` CLI, pick an ID listed by `agy models`, enable the profile by reviewed config change, pass a live pilot. |
 | **Claude implementer / reviewer** | Experimental file-only MCP broker | Verify CLI flags, `prepare` and `probe` the exact bundle, and retain lifecycle receipts. |
 | **Codex reviewer** | Opt-in, disabled by default | Run `codex-review qualify`, inspect all probe results and absent targets, then deliberately enable the profile. (macOS/Linux only.) |
+| **Gemini CLI reviewer** | Opt-in, cross-platform (`gemini-review`) | Run `gemini-review qualify` on macOS, Linux, or Windows; uses isolated read-only tool settings (`tools.core: []`) and `gemini-session-metadata` evidence. |
+| **Sandboxed native worker** | Supported (`sandbox-worker`) | Runs Claude or Codex in a credential-scrubbed worktree or Docker sandbox with local test/lint feedback, followed by base-trusted `gate` + fresh review. |
 | **Codex implementer** | Disabled | Requires separately verified native capability confinement; do not enable by flipping a flag. |
 | **OpenCode** | Setup, shared instructions, and optional `--opencode` command adapters | Confined worker dispatch is not qualified. |
 | **Docker gate runner** | Local Docker with pinned Linux image (Python 3.11 stdlib + Git + `make`) | Add and review a project-specific Dockerfile and `gates.inputs` for real app dependencies (Node, Lua, Python deps, etc.). |

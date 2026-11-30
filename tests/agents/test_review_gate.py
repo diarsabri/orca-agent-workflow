@@ -564,6 +564,8 @@ class ReviewGateTests(unittest.TestCase):
             agent="gemini",
             requested_model="gemini-2.5-pro",
             effective_model="gemini-2.5-pro",
+            model_evidence="gemini-session-metadata",
+            qualification_sha256="f" * 64,
         )
         self.assertEqual(self.errors(record), [])
 

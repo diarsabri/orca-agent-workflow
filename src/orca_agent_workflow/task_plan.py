@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Turn an approved spec's agent-task block into a scoped manifest and brief.
+"""Turn an approved spec into a scoped or sandboxed manifest and brief.
 
 The coordinator runs this from the task checkout. It writes only under ignored
 ``.tmp/``: ``.tmp/agent-tasks/<head>-<role>/`` for the manifest and brief, and for
-reviewers ``.tmp/agent-reviews/<head>/`` for the evidence. Every readable path is
-listed in the brief, because scoped clients cannot list directories.
+reviewers ``.tmp/agent-reviews/<head>/`` for the evidence. Lightweight Intent &
+Invariant specs work without an ``agent-task`` file-list block (defaulting to
+``sandbox`` confinement); specs with explicit ``agent-task`` file lists default to
+``file-broker`` confinement.
 """
 
 from __future__ import annotations
@@ -14,16 +16,41 @@ import json
 import re
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from orca_agent_workflow import policy, task_scope
 
-BLOCK = re.compile(r"^```agent-task\n(.*?)\n```$", re.MULTILINE | re.DOTALL)
+BLOCK = re.compile(r"^```agent-task\r?\n(.*?)\r?\n```[ \t]*$", re.MULTILINE | re.DOTALL)
 STATUS_LINE = re.compile(
     r'status:[ \t]*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\']+))(?:[ \t]+#.*)?[ \t]*$'
 )
+TITLE_LINE = re.compile(
+    r'title:[ \t]*(?:"([^"]*)"|\'([^\']*)\'|([^\n#]+?))(?:[ \t]+#.*)?[ \t]*$'
+)
+BULLET_LINE = re.compile(r"^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?(.+)$")
+CONFINEMENTS = ("sandbox", "file-broker")
+_BROKER_MANIFEST_FIELDS = frozenset(
+    {
+        "version",
+        "root",
+        "head",
+        "role",
+        "approval_reference",
+        "expires_at",
+        "read",
+        "write",
+        "sensitive",
+        "commands",
+        "runtime_read",
+        "infrastructure",
+        "policy_base",
+        "sensitive_extra",
+    }
+)
+_PLAN_EXTRA_FIELDS = frozenset({"confinement", "intent"})
 STANDARDS = ["AGENTS.md"]
 IMPLEMENTER_CONTEXT = [".agents/docs/roles/implementer.md"]
 REVIEWER_CONTEXT = [
@@ -50,17 +77,225 @@ def strings(value: Any, where: str) -> list[str]:
     return value
 
 
-def load_block(spec: Path) -> dict[str, Any]:
-    """Parse the single agent-task block strictly; unknown or misspelled keys are refused."""
+def _split_frontmatter(text: str) -> tuple[list[str], list[str]]:
+    """Split an optional leading YAML frontmatter block from markdown body lines."""
+    lines = text.splitlines()
+    if not lines or lines[0].rstrip(" \t") != "---":
+        return [], lines
+    for index, line in enumerate(lines[1:], start=1):
+        if line.rstrip(" \t") == "---":
+            return lines[1:index], lines[index + 1 :]
+    return [], lines
+
+
+def _frontmatter_title(frontmatter: list[str]) -> str | None:
+    for line in frontmatter:
+        if re.match(r"title:[ \t]*", line):
+            match = TITLE_LINE.fullmatch(line)
+            if match:
+                raw = next(g for g in match.groups() if g is not None).strip()
+                if raw:
+                    return raw
+    return None
+
+
+def _first_h1(body_lines: list[str]) -> str:
+    in_fence = False
+    for line in body_lines:
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = re.match(r"^#[ \t]+(.+?)\s*$", line)
+        if match:
+            return match.group(1).rstrip("#").strip()
+    return ""
+
+
+def _extract_sections(body_lines: list[str]) -> dict[str, list[str]]:
+    """Collect markdown sections keyed by casefolded heading text, ignoring fenced blocks."""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    in_fence = False
+    for line in body_lines:
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            if current is not None:
+                sections[current].append(line)
+            continue
+        if not in_fence:
+            heading = re.match(r"^(#{1,3})[ \t]+(.+?)\s*$", line)
+            if heading:
+                level = len(heading.group(1))
+                if level == 1:
+                    current = None
+                else:
+                    name = re.sub(r"\s+", " ", heading.group(2).rstrip("#").strip()).casefold()
+                    current = name
+                    sections.setdefault(current, [])
+                continue
+        if current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def _extract_bullets(lines: list[str], *, fallback_lines: bool = True) -> list[str]:
+    """Extract bulleted or numbered list items from section lines."""
+    items: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = BULLET_LINE.match(line)
+        if match:
+            items.append(match.group(1).strip())
+        elif items and stripped and (line.startswith("  ") or line.startswith("\t")):
+            items[-1] = f"{items[-1]} {stripped}"
+    if items or not fallback_lines:
+        return items
+    plain: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if not in_fence and stripped:
+            plain.append(stripped)
+    return plain
+
+
+def _extract_goal(sections: dict[str, list[str]]) -> str:
+    for heading in ("goal", "intent"):
+        if heading in sections:
+            lines = _non_fence_lines(sections[heading])
+            text = "\n".join(lines).strip()
+            if text:
+                return text
+    if "goal and acceptance" in sections:
+        prose: list[str] = []
+        in_fence = False
+        for line in sections["goal and acceptance"]:
+            stripped = line.strip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence or not stripped:
+                continue
+            if BULLET_LINE.match(line):
+                continue
+            prose.append(stripped)
+        if prose:
+            return "\n".join(prose).strip()
+        fallback = _non_fence_lines(sections["goal and acceptance"])
+        return "\n".join(fallback).strip()
+    return ""
+
+
+def _non_fence_lines(lines: list[str]) -> list[str]:
+    result: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if not in_fence and stripped:
+            result.append(stripped)
+    return result
+
+
+def _block_has_file_scope(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    worker = block.get("implementer")
+    if not isinstance(worker, dict):
+        return False
+    for key in ("read", "write", "sensitive"):
+        values = worker.get(key)
+        if isinstance(values, list) and any(isinstance(v, str) and v for v in values):
+            return True
+    return False
+
+
+def parse_intent_spec(path: Path) -> dict[str, Any]:
+    """Extract structured intent, invariant, and acceptance metadata from a markdown spec."""
+    text = path.read_text(encoding="utf-8")
+    frontmatter, body_lines = _split_frontmatter(text)
+    title = _frontmatter_title(frontmatter) or _first_h1(body_lines)
+    sections = _extract_sections(body_lines)
+
+    goal = _extract_goal(sections)
+
+    invariants: list[str] = []
+    for heading in ("invariants", "non-negotiable invariants"):
+        if heading in sections:
+            invariants = _extract_bullets(sections[heading], fallback_lines=True)
+            if invariants:
+                break
+
+    acceptance: list[str] = []
+    for heading in ("acceptance", "acceptance criteria"):
+        if heading in sections:
+            acceptance = _extract_bullets(sections[heading], fallback_lines=True)
+            if acceptance:
+                break
+    if not acceptance and "goal and acceptance" in sections:
+        acceptance = _extract_bullets(sections["goal and acceptance"], fallback_lines=False)
+
+    out_of_scope: list[str] = []
+    if "out of scope" in sections:
+        out_of_scope = _extract_bullets(sections["out of scope"], fallback_lines=True)
+
+    has_file_scope = False
+    found = BLOCK.findall(text)
+    if len(found) == 1:
+        try:
+            parsed = json.loads(found[0])
+        except ValueError:
+            parsed = None
+        has_file_scope = _block_has_file_scope(parsed)
+
+    return {
+        "title": title,
+        "goal": goal,
+        "invariants": invariants,
+        "acceptance": acceptance,
+        "out_of_scope": out_of_scope,
+        "has_file_scope": has_file_scope,
+    }
+
+
+def load_block(spec: Path, *, required: bool = True) -> dict[str, Any]:
+    """Parse the optional/required agent-task block strictly; unknown keys are refused."""
     text = spec.read_text(encoding="utf-8")
     found = BLOCK.findall(text)
+    if not found:
+        if required:
+            raise ValueError("The spec needs exactly one ```agent-task block")
+        return {
+            "tier": "light",
+            "confinement": "sandbox",
+            "implementer": {"read": [], "write": [], "sensitive": []},
+            "review": {"read": []},
+        }
     if len(found) != 1:
         raise ValueError("The spec needs exactly one ```agent-task block")
     block = json.loads(found[0])
-    if not isinstance(block, dict) or set(block) - {"tier", "implementer", "review"}:
-        raise ValueError("agent-task keys are tier, implementer and review")
+    allowed_keys = {"tier", "confinement", "implementer", "review"}
+    if not isinstance(block, dict) or set(block) - allowed_keys:
+        raise ValueError("agent-task keys are tier, confinement, implementer and review")
     if block.get("tier") not in ("light", "full"):
         raise ValueError("agent-task needs tier light or full")
+    if "confinement" in block and block["confinement"] not in CONFINEMENTS:
+        raise ValueError("agent-task confinement must be sandbox or file-broker")
     worker = block.get("implementer")
     review = block.get("review", {"read": []})
     if not isinstance(worker, dict) or set(worker) != {"read", "write", "sensitive"}:
@@ -71,6 +306,8 @@ def load_block(spec: Path) -> dict[str, Any]:
         strings(worker[key], f"implementer.{key}")
     strings(review["read"], "review.read")
     block["review"] = review
+    if "confinement" not in block:
+        block["confinement"] = "file-broker" if _block_has_file_scope(block) else "sandbox"
     if worker["sensitive"]:
         if block["tier"] != "full":
             raise ValueError("Sensitive files require tier full")
@@ -83,6 +320,21 @@ def load_block(spec: Path) -> dict[str, Any]:
         if missing:
             raise ValueError("Name each sensitive file with its reason: " + ", ".join(missing))
     return block
+
+
+def resolve_confinement(block: dict[str, Any] | None, explicit: str | None = None) -> str:
+    """Resolve effective confinement: explicit flag > block preference > file-scope default."""
+    if explicit is not None:
+        if explicit not in CONFINEMENTS:
+            raise ValueError("confinement must be sandbox or file-broker")
+        return explicit
+    if isinstance(block, dict):
+        declared = block.get("confinement")
+        if declared in CONFINEMENTS:
+            return declared
+        if _block_has_file_scope(block):
+            return "file-broker"
+    return "sandbox"
 
 
 def sensitive_section(text: str) -> list[str]:
@@ -184,13 +436,54 @@ def unique(values: list[str]) -> list[str]:
 def write_manifest(out: Path, data: dict[str, Any]) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     manifest = out / "scope.json"
+    extra_keys = set(data) - _BROKER_MANIFEST_FIELDS
+    if not extra_keys:
+        task_scope.atomic_json(manifest, data)
+        task_scope.Scope(manifest)  # validate with the broker's own rules before use
+        return manifest
+    if extra_keys - _PLAN_EXTRA_FIELDS or not _BROKER_MANIFEST_FIELDS <= set(data):
+        raise ValueError("Unsupported manifest fields/version")
+    if "confinement" in data and data["confinement"] not in CONFINEMENTS:
+        raise ValueError("confinement must be sandbox or file-broker")
+    if "intent" in data and not isinstance(data["intent"], dict):
+        raise ValueError("intent must be a JSON object")
+    broker_data = {key: data[key] for key in _BROKER_MANIFEST_FIELDS}
+    # Validate the core v3 broker manifest rules before writing the extended manifest.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=out, prefix=".scope-validate-", suffix=".json",
+        delete=False, newline="\n",
+    ) as handle:
+        tmp_path = Path(handle.name)
+        json.dump(broker_data, handle, indent=2)
+        handle.write("\n")
+    try:
+        task_scope.Scope(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     task_scope.atomic_json(manifest, data)
-    task_scope.Scope(manifest)  # validate with the broker's own rules before use
     return manifest
 
 
 def path_list(paths: list[str]) -> str:
     return "\n".join(f"- `{p}`" for p in paths) if paths else "- (none)"
+
+
+def bullet_list(items: list[str]) -> str:
+    return "\n".join(f"- {item}" for item in items) if items else "- (none)"
+
+
+def _intent_brief_block(intent: dict[str, Any], *, always_show_headers: bool = False) -> str:
+    """Format extracted spec intent, invariants, acceptance criteria and out-of-scope."""
+    parts: list[str] = []
+    if intent.get("goal"):
+        parts.append(f"Goal:\n{intent['goal']}")
+    if intent.get("invariants") or always_show_headers:
+        parts.append(f"Invariants (non-negotiable):\n{bullet_list(intent.get('invariants', []))}")
+    if intent.get("acceptance") or always_show_headers:
+        parts.append(f"Acceptance criteria:\n{bullet_list(intent.get('acceptance', []))}")
+    if intent.get("out_of_scope"):
+        parts.append(f"Out of scope:\n{bullet_list(intent['out_of_scope'])}")
+    return "\n\n".join(parts)
 
 
 def default_base(root: Path) -> str:
@@ -208,13 +501,23 @@ def trusted(root: Path, base: str) -> dict[str, Any]:
 
 
 def plan_implementer(
-    root: Path, spec: str, block: dict[str, Any], hours: float, base: str | None = None
+    root: Path,
+    spec: str,
+    block: dict[str, Any] | None = None,
+    hours: float = 3.0,
+    base: str | None = None,
+    *,
+    confinement: str | None = None,
 ) -> Path:
     head = git(root, "rev-parse", "HEAD").strip()
     require_approved(root, spec)
     base = base or default_base(root)
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("--base must be a full commit SHA")
+    if block is None:
+        block = load_block(root / spec, required=False)
+    intent = parse_intent_spec(root / spec)
+    resolved_confinement = resolve_confinement(block, confinement)
     worker = block["implementer"]
     trusted_policy = trusted(root, base)
     read = unique(STANDARDS + [spec] + IMPLEMENTER_CONTEXT + worker["read"])
@@ -232,12 +535,41 @@ def plan_implementer(
         "runtime_read": [],
         "infrastructure": [],
         **trusted_policy,
+        "confinement": resolved_confinement,
+        "intent": intent,
     }
     out = root / ".tmp/agent-tasks" / f"{head}-implementer"
     write_manifest(out, data)
-    (out / "brief.md").write_text(
-        f"""Implement the approved spec `{spec}` at head `{head}`. Follow `AGENTS.md` and
-`.agents/docs/roles/implementer.md`. Tier: {block['tier']}.
+    intent_section = _intent_brief_block(
+        intent, always_show_headers=(resolved_confinement == "sandbox")
+    )
+    intent_chunk = f"\n\n{intent_section}" if intent_section else ""
+    if resolved_confinement == "sandbox":
+        brief_text = (
+            f"""Implement the approved spec `{spec}` at head `{head}`. Follow `AGENTS.md` and
+`.agents/docs/roles/implementer.md`. Tier: {block['tier']}. Confinement: sandbox.{intent_chunk}
+
+Execution boundary (sandboxed native worker):
+You are running inside an isolated worktree checkout with a scrubbed environment. You may
+read and edit repository files and run local tests, linters and type checks to iterate
+until the acceptance criteria pass. Do not modify workflow controls (`.agents/`, `.claude/`,
+`.codex/`, `.opencode/`, `.github/`, `.githooks/`, `AGENTS.md`, `CLAUDE.md`, `specs/`) or
+unapproved sensitive files, and do not push or access external services.
+
+Reference paths:
+{path_list(read)}
+
+Declared sensitive paths (change only as the spec authorizes, and explain each change):
+{path_list(data["sensitive"])}
+
+The coordinator will inspect the complete diff, run base-trusted gates, and run a fresh
+independent cross-provider review against the invariants and acceptance criteria above.
+"""
+        )
+    else:
+        brief_text = (
+            f"""Implement the approved spec `{spec}` at head `{head}`. Follow `AGENTS.md` and
+`.agents/docs/roles/implementer.md`. Tier: {block['tier']}. Confinement: file-broker.{intent_chunk}
 
 Your client exposes only task-scoped file tools, a scope-question tool and report. It
 cannot list directories, so every path you may read is listed below. Read responses are
@@ -258,23 +590,30 @@ something is ambiguous, ask with task.request_scope and end your turn; on an Orc
 read replies with task.mailbox. When done, call task.report with the exact Task and
 Dispatch IDs injected by Orca and: changed files and purpose, verification (not run),
 and deviations, assumptions and risks.
-""", encoding="utf-8", newline="\n"
-    )
+"""
+        )
+    (out / "brief.md").write_text(brief_text, encoding="utf-8", newline="\n")
     return out
 
 
 def plan_reviewer(
     root: Path,
     spec: str,
-    block: dict[str, Any],
-    hours: float,
-    base: str,
+    block: dict[str, Any] | None = None,
+    hours: float = 3.0,
+    base: str | None = None,
     coordinator_checks: Path | None = None,
+    *,
+    confinement: str | None = None,
 ) -> Path:
     head = git(root, "rev-parse", "HEAD").strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", base):
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("--base must be a full commit SHA")
     require_approved(root, spec)
+    if block is None:
+        block = load_block(root / spec, required=False)
+    intent = parse_intent_spec(root / spec)
+    resolved_confinement = resolve_confinement(block, confinement)
     trusted_policy = trusted(root, base)
     evidence = root / ".tmp/agent-reviews" / head
     evidence.mkdir(parents=True, exist_ok=True)
@@ -332,13 +671,20 @@ def plan_reviewer(
         "runtime_read": [],
         "infrastructure": [],
         **trusted_policy,
+        "confinement": resolved_confinement,
+        "intent": intent,
     }
     out = root / ".tmp/agent-tasks" / f"{head}-reviewer"
     write_manifest(out, data)
+    intent_section = _intent_brief_block(intent, always_show_headers=True)
     (out / "brief.md").write_text(
         f"""Independently review the complete change {base}..{head} for the approved spec
-`{spec}` (tier {block['tier']}). Do not implement changes. You are a fresh session,
-independent of the planner and implementer.
+`{spec}` (tier {block['tier']}, confinement {resolved_confinement}). Do not implement changes.
+You are a fresh session, independent of the planner and implementer.
+
+Audit the diff directly against every spec invariant and acceptance criterion below.
+
+{intent_section}
 
 Your client exposes only task-scoped read tools, a scope-question tool and report. It
 cannot list directories, so every path you may read is listed below. Read responses are
@@ -363,7 +709,7 @@ with `task.mailbox`. Otherwise reply with the complete report as your final mess
     return out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", required=True)
     parser.add_argument("--role", required=True, choices=["implementer", "reviewer"])
@@ -374,24 +720,48 @@ def main() -> int:
     )
     parser.add_argument("--hours", type=float, default=3.0)
     parser.add_argument(
+        "--confinement",
+        choices=list(CONFINEMENTS),
+        default=None,
+        help="Worker confinement mode: defaults to file-broker when the spec defines "
+        "non-empty implementer file paths, or sandbox for lightweight Intent & Invariant specs",
+    )
+    parser.add_argument(
         "--coordinator-checks",
         type=Path,
         help="Optional coordinator check summary copied to coordinator-checks.md for reviewers",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root = policy.project_root().resolve()
     spec = args.spec
     task_scope.relative(spec)
-    block = load_block(root / spec)
+    block = load_block(root / spec, required=False)
+    confinement = resolve_confinement(block, args.confinement)
     if args.role == "implementer":
         if args.coordinator_checks is not None:
             parser.error("--coordinator-checks is only supported for reviewers")
-        out = plan_implementer(root, spec, block, args.hours, args.base)
+        out = plan_implementer(root, spec, block, args.hours, args.base, confinement=confinement)
     else:
         if not args.base:
             parser.error("--base is required for reviewers")
-        out = plan_reviewer(root, spec, block, args.hours, args.base, args.coordinator_checks)
-    print(json.dumps({"manifest": str(out / "scope.json"), "brief": str(out / "brief.md")}))
+        out = plan_reviewer(
+            root,
+            spec,
+            block,
+            args.hours,
+            args.base,
+            args.coordinator_checks,
+            confinement=confinement,
+        )
+    print(
+        json.dumps(
+            {
+                "manifest": str(out / "scope.json"),
+                "brief": str(out / "brief.md"),
+                "confinement": confinement,
+            }
+        )
+    )
     return 0
 
 

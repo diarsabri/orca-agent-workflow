@@ -17,12 +17,14 @@ COMMANDS = {
     "doctor": ("doctor", "Inspect local prerequisites"),
     "plan": ("task_plan", "Generate a worker or reviewer manifest and brief"),
     "scope": ("task_scope", "Prepare, probe, launch or serve a scoped client"),
+    "sandbox-worker": ("sandbox_worker", "Run a native coding agent in a credential-scrubbed sandbox"),
     "resume-dispatch": ("resume_dispatch", "Wait for Claude trust and dispatch a prepared brief"),
     "gate": ("run_gates", "Run project checks in the isolated gate container"),
     "native-check": ("native", "Run reviewed Xcode tests on the coordinator host"),
     "review": ("review", "Run a fresh standalone read-only review and validate evidence"),
     "review-gate": ("review_gate", "Validate revision-bound review evidence"),
     "codex-review": ("codex_review", "Qualify or run the Codex reviewer adapter"),
+    "gemini-review": ("gemini_review", "Qualify or run the Gemini CLI reviewer adapter"),
 }
 # init and migrate run before a project pins a version; review-gate checks itself against
 # the reviewed base's pin, not the branch's working tree.
